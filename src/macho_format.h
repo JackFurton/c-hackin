@@ -347,6 +347,17 @@ struct dyld_chained_starts_in_segment {
 #define BIND_SPECIAL_DYLIB_FLAT_LOOKUP     (-2)
 #define BIND_SPECIAL_DYLIB_WEAK_LOOKUP     (-3)
 
+/* ---- exports trie (LC_DYLD_EXPORTS_TRIE / LC_DYLD_INFO) ---- */
+
+#define EXPORT_SYMBOL_FLAGS_KIND_MASK         0x03u
+#define EXPORT_SYMBOL_FLAGS_KIND_REGULAR      0x00u
+#define EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL 0x01u
+#define EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE     0x02u
+#define EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION   0x04u
+#define EXPORT_SYMBOL_FLAGS_REEXPORT          0x08u
+#define EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER 0x10u
+#define EXPORT_SYMBOL_FLAGS_STATIC_RESOLVER   0x20u
+
 _Static_assert(sizeof(struct mach_header_64) == 32, "mach_header_64 layout");
 _Static_assert(sizeof(struct segment_command_64) == 72, "segment_command_64 layout");
 _Static_assert(sizeof(struct section_64) == 80, "section_64 layout");

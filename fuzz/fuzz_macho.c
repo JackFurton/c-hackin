@@ -50,6 +50,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         (void)sink;
         free(stubs);
     }
+    macho_export *exps;
+    size_t nexps;
+    if (macho_exports(&m, &exps, &nexps) == 0) {
+        volatile uint8_t sink = 0;
+        for (size_t i = 0; i < nexps; i++) {
+            for (const char *s = exps[i].name; s && *s; s++)
+                sink ^= (uint8_t)*s;
+            for (const char *s = exps[i].import_name; s && *s; s++)
+                sink ^= (uint8_t)*s;
+        }
+        (void)sink;
+        macho_exports_free(exps, nexps);
+    }
     for (int i = 1; i <= m.nsects; i++) {
         const uint8_t *d = macho_section_data(&m, m.sects[i]);
         volatile uint8_t sink = 0;
