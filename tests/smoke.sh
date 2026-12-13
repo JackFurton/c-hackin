@@ -31,6 +31,8 @@ check "entry point resolves to _main" grep -qE '^entry +0x[0-9a-f]+  _main$' <("
 check "funcs survive strip" diff <(addrs $S) <(addrs $S.stripped)
 check "stripped funcs are unnamed" grep -q '2 functions, 2 without a symbol' <("$PRY" funcs $S.stripped)
 check "strings finds literals" grep -q '"access granted"' <("$PRY" strings $S)
+check "strings -a finds __const secret" grep -q '__TEXT,__const.*"hunter2"' <("$PRY" strings -a $S)
+check "strings -a -n filters short runs" bash -c "! '$PRY' strings -a -n 8 '$S' | grep -q 'hunter2'"
 check "hex resolves symbols" grep -qE '^[0-9a-f]{16}  ' <("$PRY" hex $S _main 16)
 check "disasm resolves calls to symbols" grep -qE 'bl +0x[0-9a-f]+ <_check>$' <("$PRY" disasm $S _main)
 check "disasm resolves stub calls" grep -qE 'bl +0x[0-9a-f]+ <_printf>$' <("$PRY" disasm $S _main)
