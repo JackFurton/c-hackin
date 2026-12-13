@@ -304,11 +304,56 @@ struct nlist_64 {
     uint64_t n_value; /* the address, for defined symbols */
 };
 
+/* ---- chained fixups (LC_DYLD_CHAINED_FIXUPS) ---- */
+
+struct dyld_chained_fixups_header {
+    uint32_t fixups_version; /* 0 */
+    uint32_t starts_offset;  /* offset of dyld_chained_starts_in_image */
+    uint32_t imports_offset; /* offset of imports table */
+    uint32_t symbols_offset; /* offset of symbol strings */
+    uint32_t imports_count;
+    uint32_t imports_format; /* DYLD_CHAINED_IMPORT* */
+    uint32_t symbols_format; /* 0 = uncompressed */
+};
+
+struct dyld_chained_starts_in_segment {
+    uint32_t size;
+    uint16_t page_size;
+    uint16_t pointer_format; /* DYLD_CHAINED_PTR_* */
+    uint64_t segment_offset;
+    uint32_t max_valid_pointer;
+    uint16_t page_count;
+    uint16_t page_start[1]; /* page_count entries starting at byte offset 22 */
+};
+
+#define DYLD_CHAINED_PTR_START_NONE  0xffffu
+#define DYLD_CHAINED_PTR_START_MULTI 0x8000u
+
+#define DYLD_CHAINED_PTR_ARM64E             1
+#define DYLD_CHAINED_PTR_64                 2
+#define DYLD_CHAINED_PTR_64_OFFSET          6
+#define DYLD_CHAINED_PTR_ARM64E_KERNEL      7
+#define DYLD_CHAINED_PTR_ARM64E_USERLAND    9
+#define DYLD_CHAINED_PTR_ARM64E_FIRMWARE    10
+#define DYLD_CHAINED_PTR_ARM64E_USERLAND24  12
+
+#define DYLD_CHAINED_IMPORT          1
+#define DYLD_CHAINED_IMPORT_ADDEND   2
+#define DYLD_CHAINED_IMPORT_ADDEND64 3
+
+/* Special signed library ordinals used in chained imports (and bind opcodes). */
+#define BIND_SPECIAL_DYLIB_SELF            0
+#define BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE (-1)
+#define BIND_SPECIAL_DYLIB_FLAT_LOOKUP     (-2)
+#define BIND_SPECIAL_DYLIB_WEAK_LOOKUP     (-3)
+
 _Static_assert(sizeof(struct mach_header_64) == 32, "mach_header_64 layout");
 _Static_assert(sizeof(struct segment_command_64) == 72, "segment_command_64 layout");
 _Static_assert(sizeof(struct section_64) == 80, "section_64 layout");
 _Static_assert(sizeof(struct nlist_64) == 16, "nlist_64 layout");
 _Static_assert(sizeof(struct dysymtab_command) == 80, "dysymtab_command layout");
 _Static_assert(sizeof(struct entry_point_command) == 24, "entry_point_command layout");
+_Static_assert(sizeof(struct dyld_chained_fixups_header) == 28, "dyld_chained_fixups_header layout");
+_Static_assert(sizeof(struct dyld_chained_starts_in_segment) == 24, "dyld_chained_starts_in_segment layout");
 
 #endif

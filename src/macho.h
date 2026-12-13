@@ -33,6 +33,28 @@ typedef struct {
 } macho_sym;
 
 typedef struct {
+    uint64_t    addr;        /* vm address of the slot being fixed up */
+    int         is_bind;     /* 1 = bind to import, 0 = rebase */
+    int         is_auth;     /* 1 = arm64e pointer auth */
+    const char *name;        /* imported symbol name (for binds) */
+    int32_t     lib_ordinal; /* 1..ndylibs, or BIND_SPECIAL_DYLIB_* */
+    int64_t     addend;      /* signed bind addend */
+    int         weak;        /* weak import flag */
+    uint64_t    target;      /* rebased target vmaddr (for rebases) */
+    uint16_t    diversity;
+    uint8_t     addr_div;
+    uint8_t     key;         /* 0=IA, 1=IB, 2=DA, 3=DB */
+} macho_fixup;
+
+typedef struct {
+    uint64_t    addr;        /* vm address of stub in __stubs / __auth_stubs */
+    uint64_t    got_addr;    /* vm address of the GOT slot it loads */
+    const char *name;        /* imported symbol name, or NULL if unresolved */
+    int32_t     lib_ordinal;
+    int         weak;
+} macho_stub;
+
+typedef struct {
     const char *path;
     const uint8_t *file; /* the whole file, mmap'd or caller-owned */
     size_t         file_size;
@@ -71,6 +93,7 @@ typedef struct {
     int                                 has_entry;
     uint64_t                            entryoff;
     const struct linkedit_data_command *function_starts;
+    const struct linkedit_data_command *chained_fixups;
 
     char err[256];
 } macho;
@@ -91,6 +114,8 @@ const macho_sym *macho_sym_at(const macho *m, uint64_t addr);
 const macho_sym *macho_sym_named(const macho *m, const char *name);
 
 int macho_function_starts(const macho *m, uint64_t **out, size_t *count);
+int macho_chained_fixups(const macho *m, macho_fixup **out, size_t *count);
+int macho_stubs(const macho *m, macho_stub **out, size_t *count);
 
 const char *macho_arch_name(int32_t cputype, int32_t cpusubtype);
 const char *macho_lc_str(const struct load_command *lc, uint32_t offset);

@@ -22,6 +22,7 @@ info       header, arch, entry point, linked libraries
 lc         every load command, in file order
 sections   segments and the sections inside them
 syms       symbol table sorted by address, imports with their dylib
+imports    chained fixup imports with GOT and stub addresses
 funcs      function starts, which survive stripping
 strings    C string literals with their addresses
 hex        hexdump: hex <file> <addr | symbol | seg,sect> [len]
@@ -40,7 +41,7 @@ floating point, print as `.word` for now.
 
 1. Mach-O loader: done
 2. ARM64 disassembler, differential-tested against `llvm-objdump`: integer ISA done, SIMD/FP next
-3. Chained fixups and stubs, so calls resolve to `_printf` rather than an address
+3. Chained fixups and stubs: done (`pry imports`, stub calls resolve in `disasm`)
 4. Function discovery, basic blocks, CFG, xrefs
 5. ELF loader, x86-64 decoder
 6. IR lifting and a decompiler

@@ -33,8 +33,15 @@ check "stripped funcs are unnamed" grep -q '2 functions, 2 without a symbol' <("
 check "strings finds literals" grep -q '"access granted"' <("$PRY" strings $S)
 check "hex resolves symbols" grep -qE '^[0-9a-f]{16}  ' <("$PRY" hex $S _main 16)
 check "disasm resolves calls to symbols" grep -qE 'bl +0x[0-9a-f]+ <_check>$' <("$PRY" disasm $S _main)
+check "disasm resolves stub calls" grep -qE 'bl +0x[0-9a-f]+ <_printf>$' <("$PRY" disasm $S _main)
 check "disasm stops at the function's end" grep -qE ' ret$' <("$PRY" disasm $S _check | tail -1)
 check "stripped disasm labels sub_" grep -qE '^sub_[0-9a-f]+:$' <("$PRY" disasm $S.stripped)
+check "stripped disasm resolves stub calls" grep -qE 'bl +0x[0-9a-f]+ <_strcmp>$' <("$PRY" disasm $S.stripped)
+check "imports match dyld_info" \
+    diff <(dyld_info -arch arm64 -fixups $S | awk '/bind / { sub(/^.*\//, "", $5); print tolower($3), $5 }' | sort) \
+         <("$PRY" imports $S | awk '/^(0x|-)/ { sub(/^0x0*/, "0x", $2); print tolower($2), $3 }' | sort)
+check "imports survive strip" diff <("$PRY" imports $S) <("$PRY" imports $S.stripped)
+check "arm64e auth stubs resolve" grep -qE '0x[0-9a-f]+ +0x[0-9a-f]+ +_strcoll +\(libSystem\.B\.dylib\)' <("$PRY" imports /bin/ls)
 check "disasm refuses x86_64" bash -c "! '$PRY' -a x86_64 disasm /bin/ls 2>/dev/null"
 check "fat file picks requested slice" grep -qE '^arch +x86_64$' <("$PRY" -a x86_64 info /bin/ls)
 check "missing slice is an error" bash -c "! '$PRY' -a i386 info /bin/ls"
