@@ -1075,6 +1075,690 @@ static int dec_ldst(uint32_t w, uint64_t pc, arm64_insn *o)
     return 0;
 }
 
+/* ---- scalar floating-point and AdvSIMD modified immediate ---- */
+
+/* 8-bit FP immediate: sign(1), exp(3: biased -3..+4), frac(4). */
+static double decode_fp_imm8(unsigned imm8)
+{
+    double v = (double)(16u + (imm8 & 0xfu)) / 16.0;
+    int exp = (imm8 & 0x40u) ? (int)((imm8 >> 4) & 3u) - 3 : (int)((imm8 >> 4) & 3u) + 1;
+    while (exp > 0) {
+        v *= 2.0;
+        exp--;
+    }
+    while (exp < 0) {
+        v *= 0.5;
+        exp++;
+    }
+    return (imm8 & 0x80u) ? -v : v;
+}
+
+static char fp_reg_ch(unsigned ftype)
+{
+    static const char ch[4] = {'s', 'd', 0, 'h'};
+    return ch[ftype & 3u];
+}
+
+static int dec_fp(uint32_t w, arm64_insn *o)
+{
+    if (BITS(w, 30, 29) != 0)
+        return 0;
+
+    unsigned sf = BIT(w, 31), ftype = BITS(w, 23, 22), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    char fc = fp_reg_ch(ftype);
+
+    if (BIT(w, 24)) { /* floating-point data-processing (3 source) */
+        static const char *const names[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
+        if (sf || !fc)
+            return 0;
+        unsigned o1 = BIT(w, 21), rm = BITS(w, 20, 16), o0 = BIT(w, 15), ra = BITS(w, 14, 10);
+        mn(o, names[(o1 << 1) | o0]);
+        op(o, "%c%u, %c%u, %c%u, %c%u", fc, rd, fc, rn, fc, rm, fc, ra);
+        return 1;
+    }
+
+    if (!BIT(w, 21)) { /* conversion between floating-point and fixed-point */
+        unsigned rmode = BITS(w, 20, 19), opc = BITS(w, 18, 16), scale = BITS(w, 15, 10);
+        if (!fc || (!sf && !(scale & 32u)))
+            return 0;
+        unsigned fbits = 64u - scale;
+        if (rmode == 0 && (opc == 2 || opc == 3)) {
+            mn(o, opc == 2 ? "scvtf" : "ucvtf");
+            op(o, "%c%u, %s, #0x%x", fc, rd, gpr(rn, sf, ZR), fbits);
+            return 1;
+        }
+        if (rmode == 3 && (opc == 0 || opc == 1)) {
+            mn(o, opc == 0 ? "fcvtzs" : "fcvtzu");
+            op(o, "%s, %c%u, #0x%x", gpr(rd, sf, ZR), fc, rn, fbits);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (BITS(w, 15, 10) == 0) { /* conversion between floating-point and integer */
+        unsigned rmode = BITS(w, 20, 19), opc = BITS(w, 18, 16);
+        if (ftype == 2) {
+            if (sf && rmode == 1 && (opc == 6 || opc == 7)) {
+                mn(o, "fmov.d");
+                if (opc == 6)
+                    op(o, "%s, v%u[1]", gpr(rd, 1, ZR), rn);
+                else
+                    op(o, "v%u[1], %s", rd, gpr(rn, 1, ZR));
+                return 1;
+            }
+            return 0;
+        }
+        if (!sf && ftype == 1 && rmode == 3 && opc == 6) {
+            mn(o, "fjcvtzs");
+            op(o, "%s, d%u", gpr(rd, 0, ZR), rn);
+            return 1;
+        }
+        if (rmode == 0 && (opc == 6 || opc == 7)) {
+            if ((ftype == 0 && sf) || (ftype == 1 && !sf))
+                return 0;
+            mn(o, "fmov");
+            if (opc == 6)
+                op(o, "%s, %c%u", gpr(rd, sf, ZR), fc, rn);
+            else
+                op(o, "%c%u, %s", fc, rd, gpr(rn, sf, ZR));
+            return 1;
+        }
+        if (rmode == 0 && (opc == 2 || opc == 3)) {
+            mn(o, opc == 2 ? "scvtf" : "ucvtf");
+            op(o, "%c%u, %s", fc, rd, gpr(rn, sf, ZR));
+            return 1;
+        }
+        static const char *const cvt[4][6] = {
+            {"fcvtns", "fcvtnu", NULL, NULL, "fcvtas", "fcvtau"},
+            {"fcvtps", "fcvtpu", NULL, NULL, NULL, NULL},
+            {"fcvtms", "fcvtmu", NULL, NULL, NULL, NULL},
+            {"fcvtzs", "fcvtzu", NULL, NULL, NULL, NULL},
+        };
+        if (opc < 6 && cvt[rmode][opc]) {
+            mn(o, cvt[rmode][opc]);
+            op(o, "%s, %c%u", gpr(rd, sf, ZR), fc, rn);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (sf || !fc)
+        return 0;
+
+    if (BITS(w, 14, 10) == 0x10) { /* floating-point data-processing (1 source) */
+        unsigned opc = BITS(w, 20, 15);
+        if (opc == 4 || opc == 5 || opc == 7) {
+            unsigned dst_ft = opc - 4u;
+            if (dst_ft == ftype)
+                return 0;
+            mn(o, "fcvt");
+            op(o, "%c%u, %c%u", fp_reg_ch(dst_ft), rd, fc, rn);
+            return 1;
+        }
+        static const char *const names[20] = {
+            [0x00] = "fmov",     [0x01] = "fabs",     [0x02] = "fneg",     [0x03] = "fsqrt",
+            [0x08] = "frintn",   [0x09] = "frintp",   [0x0a] = "frintm",   [0x0b] = "frintz",
+            [0x0c] = "frinta",   [0x0e] = "frintx",   [0x0f] = "frinti",   [0x10] = "frint32z",
+            [0x11] = "frint32x", [0x12] = "frint64z", [0x13] = "frint64x",
+        };
+        if (opc >= 20 || !names[opc])
+            return 0;
+        if (opc >= 0x10 && ftype == 3)
+            return 0;
+        mn(o, names[opc]);
+        op(o, "%c%u, %c%u", fc, rd, fc, rn);
+        return 1;
+    }
+
+    if (BITS(w, 15, 10) == 0x08 && BITS(w, 2, 0) == 0) { /* floating-point compare */
+        unsigned rm = BITS(w, 20, 16), zero = BIT(w, 3), exc = BIT(w, 4);
+        if (zero && rm != 0)
+            return 0;
+        mn(o, exc ? "fcmpe" : "fcmp");
+        if (zero)
+            op(o, "%c%u, #0.0", fc, rn);
+        else
+            op(o, "%c%u, %c%u", fc, rn, fc, rm);
+        return 1;
+    }
+
+    if (BITS(w, 12, 5) == 0x80) { /* floating-point immediate */
+        mn(o, "fmov");
+        op(o, "%c%u, #%.8f", fc, rd, decode_fp_imm8(BITS(w, 20, 13)));
+        return 1;
+    }
+
+    unsigned low2 = BITS(w, 11, 10);
+    unsigned rm = BITS(w, 20, 16);
+    if (low2 == 1) { /* floating-point conditional compare */
+        mn(o, BIT(w, 4) ? "fccmpe" : "fccmp");
+        op(o, "%c%u, %c%u, #0x%x, %s", fc, rn, fc, rm, BITS(w, 3, 0), conds[BITS(w, 15, 12)]);
+        return 1;
+    }
+    if (low2 == 2) { /* floating-point data-processing (2 source) */
+        static const char *const names[9] = {
+            "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul",
+        };
+        unsigned opc = BITS(w, 15, 12);
+        if (opc >= 9)
+            return 0;
+        mn(o, names[opc]);
+        op(o, "%c%u, %c%u, %c%u", fc, rd, fc, rn, fc, rm);
+        return 1;
+    }
+    if (low2 == 3) { /* floating-point conditional select */
+        mn(o, "fcsel");
+        op(o, "%c%u, %c%u, %c%u, %s", fc, rd, fc, rn, fc, rm, conds[BITS(w, 15, 12)]);
+        return 1;
+    }
+    return 0;
+}
+
+static int dec_simd_mod_imm(uint32_t w, arm64_insn *o)
+{
+    if (BIT(w, 31) || !BIT(w, 24) || BITS(w, 23, 19) != 0 || BITS(w, 11, 10) != 1)
+        return 0;
+
+    unsigned q = BIT(w, 30), inv = BIT(w, 29), cmode = BITS(w, 15, 12), rd = BITS(w, 4, 0);
+    unsigned imm8 = (BITS(w, 18, 16) << 5) | BITS(w, 9, 5);
+
+    if (cmode < 8) {
+        int is_logic = (cmode & 1u) != 0;
+        unsigned sh = (cmode >> 1) * 8u;
+        const char *base = inv ? (is_logic ? "bic" : "mvni") : (is_logic ? "orr" : "movi");
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", base, q ? "4s" : "2s");
+        op(o, "v%u, #0x%x", rd, imm8);
+        if (sh)
+            op(o, ", lsl #%u", sh);
+        return 1;
+    }
+    if (cmode < 12) {
+        int is_logic = (cmode & 1u) != 0;
+        unsigned sh = ((cmode - 8u) >> 1) * 8u;
+        const char *base = inv ? (is_logic ? "bic" : "mvni") : (is_logic ? "orr" : "movi");
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", base, q ? "8h" : "4h");
+        op(o, "v%u, #0x%x", rd, imm8);
+        if (sh)
+            op(o, ", lsl #%u", sh);
+        return 1;
+    }
+    if (cmode == 12 || cmode == 13) {
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", inv ? "mvni" : "movi", q ? "4s" : "2s");
+        op(o, "v%u, #0x%x, msl #%u", rd, imm8, cmode == 12 ? 8u : 16u);
+        return 1;
+    }
+    if (cmode == 14) {
+        if (!inv) {
+            snprintf(o->mnemonic, sizeof o->mnemonic, "movi.%s", q ? "16b" : "8b");
+            op(o, "v%u, #0x%x", rd, imm8);
+            return 1;
+        }
+        uint64_t imm64 = 0;
+        for (unsigned i = 0; i < 8; i++)
+            if (imm8 & (1u << i))
+                imm64 |= 0xffull << (i * 8);
+        if (q) {
+            mn(o, "movi.2d");
+            if (imm64)
+                op(o, "v%u, #0x%014" PRIx64, rd, imm64);
+            else
+                op(o, "v%u, #0000000000000000", rd);
+        } else {
+            mn(o, "movi");
+            if (imm64)
+                op(o, "d%u, #0x%014" PRIx64, rd, imm64);
+            else
+                op(o, "d%u, #0000000000000000", rd);
+        }
+        return 1;
+    }
+    /* cmode == 15 */
+    if (inv && !q)
+        return 0;
+    snprintf(o->mnemonic, sizeof o->mnemonic, "fmov.%s", inv ? "2d" : (q ? "4s" : "2s"));
+    op(o, "v%u, #%.8f", rd, decode_fp_imm8(imm8));
+    return 1;
+}
+
+static const char *vec_arr(unsigned size, unsigned q)
+{
+    static const char *const t[4][2] = {
+        {"8b", "16b"}, {"4h", "8h"}, {"2s", "4s"}, {NULL, "2d"},
+    };
+    return t[size & 3u][q & 1u];
+}
+
+static const char *fp_vec_arr(unsigned sz, unsigned q)
+{
+    return sz ? (q ? "2d" : NULL) : (q ? "4s" : "2s");
+}
+
+static int dec_simd_2misc(uint32_t w, int scalar, arm64_insn *o)
+{
+    unsigned q = BIT(w, 30), u = BIT(w, 29), size = BITS(w, 23, 22);
+    unsigned opc = BITS(w, 16, 12), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    unsigned key = (u << 5) | opc;
+
+    if (scalar) {
+        static const char sc_ch[4] = {'b', 'h', 's', 'd'};
+        char c = sc_ch[size];
+        const char *m = NULL;
+        int is_zero = 0, is_fp = 0, is_fp_zero = 0, want_hi = 0;
+        switch (key) {
+        case 0x07: m = "sqabs"; break;
+        case 0x08: m = "cmgt"; is_zero = 1; break;
+        case 0x09: m = "cmeq"; is_zero = 1; break;
+        case 0x0a: m = "cmlt"; is_zero = 1; break;
+        case 0x0b: m = "abs"; break;
+        case 0x27: m = "sqneg"; break;
+        case 0x28: m = "cmge"; is_zero = 1; break;
+        case 0x29: m = "cmle"; is_zero = 1; break;
+        case 0x2b: m = "neg"; break;
+        case 0x0c: m = "fcmgt"; is_fp = 1; is_fp_zero = 1; want_hi = 1; break;
+        case 0x0d: m = "fcmeq"; is_fp = 1; is_fp_zero = 1; want_hi = 1; break;
+        case 0x0e: m = "fcmlt"; is_fp = 1; is_fp_zero = 1; want_hi = 1; break;
+        case 0x2c: m = "fcmge"; is_fp = 1; is_fp_zero = 1; want_hi = 1; break;
+        case 0x2d: m = "fcmle"; is_fp = 1; is_fp_zero = 1; want_hi = 1; break;
+        case 0x1a: m = (size & 2u) ? "fcvtps" : "fcvtns"; is_fp = 1; want_hi = -1; break;
+        case 0x1b: m = (size & 2u) ? "fcvtzs" : "fcvtms"; is_fp = 1; want_hi = -1; break;
+        case 0x1c: m = "fcvtas"; is_fp = 1; want_hi = 0; break;
+        case 0x1d: m = (size & 2u) ? "frecpe" : "scvtf"; is_fp = 1; want_hi = -1; break;
+        case 0x1f: m = "frecpx"; is_fp = 1; want_hi = 1; break;
+        case 0x3a: m = (size & 2u) ? "fcvtpu" : "fcvtnu"; is_fp = 1; want_hi = -1; break;
+        case 0x3b: m = (size & 2u) ? "fcvtzu" : "fcvtmu"; is_fp = 1; want_hi = -1; break;
+        case 0x3c: m = "fcvtau"; is_fp = 1; want_hi = 0; break;
+        case 0x3d: m = (size & 2u) ? "frsqrte" : "ucvtf"; is_fp = 1; want_hi = -1; break;
+        default: return 0;
+        }
+        if (is_fp) {
+            unsigned hi = (size >> 1) & 1u;
+            if (want_hi >= 0 && hi != (unsigned)want_hi)
+                return 0;
+            c = (size & 1u) ? 'd' : 's';
+            mn(o, m);
+            if (is_fp_zero)
+                op(o, "%c%u, %c%u, #0.0", c, rd, c, rn);
+            else
+                op(o, "%c%u, %c%u", c, rd, c, rn);
+            return 1;
+        }
+        if (key != 0x07 && key != 0x27 && size != 3)
+            return 0;
+        mn(o, m);
+        if (is_zero)
+            op(o, "%c%u, %c%u, #0", c, rd, c, rn);
+        else
+            op(o, "%c%u, %c%u", c, rd, c, rn);
+        return 1;
+    }
+
+    /* Vector 2-reg misc */
+    const char *arr = vec_arr(size, q);
+    const char *m = NULL;
+    int is_zero = 0, is_fp = 0, is_fp_zero = 0, fp_hi = 0;
+
+    switch (key) {
+    case 0x00: if (size >= 3) return 0; m = "rev64"; break;
+    case 0x01: if (size != 0) return 0; m = "rev16"; break;
+    case 0x20: if (size >= 2) return 0; m = "rev32"; break;
+    case 0x02:
+    case 0x22:
+    case 0x06:
+    case 0x26: {
+        static const char *const warr[3][2] = {{"4h", "8h"}, {"2s", "4s"}, {"1d", "2d"}};
+        if (size >= 3)
+            return 0;
+        m = (opc == 0x02) ? (u ? "uaddlp" : "saddlp") : (u ? "uadalp" : "sadalp");
+        arr = warr[size][q];
+        break;
+    }
+    case 0x04: if (size >= 3) return 0; m = "cls"; break;
+    case 0x24: if (size >= 3) return 0; m = "clz"; break;
+    case 0x05: if (size != 0) return 0; m = "cnt"; break;
+    case 0x25:
+        if (size == 0) m = "mvn";
+        else if (size == 1) { m = "rbit"; arr = vec_arr(0, q); }
+        else return 0;
+        break;
+    case 0x07: m = "sqabs"; break;
+    case 0x27: m = "sqneg"; break;
+    case 0x08: m = "cmgt"; is_zero = 1; break;
+    case 0x28: m = "cmge"; is_zero = 1; break;
+    case 0x09: m = "cmeq"; is_zero = 1; break;
+    case 0x29: m = "cmle"; is_zero = 1; break;
+    case 0x0a: m = "cmlt"; is_zero = 1; break;
+    case 0x0b: m = "abs"; break;
+    case 0x2b: m = "neg"; break;
+    case 0x0c: m = "fcmgt"; is_fp = 1; is_fp_zero = 1; fp_hi = 1; break;
+    case 0x0d: m = "fcmeq"; is_fp = 1; is_fp_zero = 1; fp_hi = 1; break;
+    case 0x0e: m = "fcmlt"; is_fp = 1; is_fp_zero = 1; fp_hi = 1; break;
+    case 0x0f: m = "fabs";  is_fp = 1; fp_hi = 1; break;
+    case 0x2c: m = "fcmge"; is_fp = 1; is_fp_zero = 1; fp_hi = 1; break;
+    case 0x2d: m = "fcmle"; is_fp = 1; is_fp_zero = 1; fp_hi = 1; break;
+    case 0x2f: m = "fneg";  is_fp = 1; fp_hi = 1; break;
+    case 0x18: m = (size & 2u) ? "frintp" : "frintn"; is_fp = 1; fp_hi = -1; break;
+    case 0x19: m = (size & 2u) ? "frintz" : "frintm"; is_fp = 1; fp_hi = -1; break;
+    case 0x1a: m = (size & 2u) ? "fcvtps" : "fcvtns"; is_fp = 1; fp_hi = -1; break;
+    case 0x1b: m = (size & 2u) ? "fcvtzs" : "fcvtms"; is_fp = 1; fp_hi = -1; break;
+    case 0x1c: m = "fcvtas"; is_fp = 1; fp_hi = 0; break;
+    case 0x1d: m = (size & 2u) ? "frecpe" : "scvtf"; is_fp = 1; fp_hi = -1; break;
+    case 0x38: m = "frinta"; is_fp = 1; fp_hi = 0; break;
+    case 0x39: m = (size & 2u) ? "frinti" : "frintx"; is_fp = 1; fp_hi = -1; break;
+    case 0x3a: m = (size & 2u) ? "fcvtpu" : "fcvtnu"; is_fp = 1; fp_hi = -1; break;
+    case 0x3b: m = (size & 2u) ? "fcvtzu" : "fcvtmu"; is_fp = 1; fp_hi = -1; break;
+    case 0x3c: m = "fcvtau"; is_fp = 1; fp_hi = 0; break;
+    case 0x3d: m = (size & 2u) ? "frsqrte" : "ucvtf"; is_fp = 1; fp_hi = -1; break;
+    case 0x3f: m = "fsqrt";  is_fp = 1; fp_hi = 1; break;
+    default: return 0;
+    }
+    if (is_fp) {
+        unsigned hi = (size >> 1) & 1u;
+        if (fp_hi >= 0 && hi != (unsigned)fp_hi)
+            return 0;
+        arr = fp_vec_arr(size & 1u, q);
+        if (!arr)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+        if (is_fp_zero)
+            op(o, "v%u, v%u, #0.0", rd, rn);
+        else
+            op(o, "v%u, v%u", rd, rn);
+        return 1;
+    }
+
+    if (!arr)
+        return 0;
+    snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+    if (is_zero)
+        op(o, "v%u, v%u, #0", rd, rn);
+    else
+        op(o, "v%u, v%u", rd, rn);
+    return 1;
+}
+
+static int dec_simd_across(uint32_t w, arm64_insn *o)
+{
+    unsigned q = BIT(w, 30), u = BIT(w, 29), size = BITS(w, 23, 22);
+    unsigned opc = BITS(w, 16, 12), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    unsigned key = (u << 5) | opc;
+
+    /* FP across lanes: u=0 => fp16 (4h/8h), u=1 => fp32 (4s); bit 23 selects min vs max. */
+    if (key == 0x0c || key == 0x0f || key == 0x2c || key == 0x2f) {
+        if (size & 1u)
+            return 0;
+        static const char *const fn[4] = {"fmaxnmv", "fmaxv", "fminnmv", "fminv"};
+        unsigned idx = (size & 2u) | (opc == 0x0f);
+        if (u) {
+            if (!q)
+                return 0;
+            snprintf(o->mnemonic, sizeof o->mnemonic, "%s.4s", fn[idx]);
+            op(o, "s%u, v%u", rd, rn);
+        } else {
+            snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", fn[idx], q ? "8h" : "4h");
+            op(o, "h%u, v%u", rd, rn);
+        }
+        return 1;
+    }
+
+    const char *m = NULL;
+    int widen = 0;
+    switch (key) {
+    case 0x03: m = "saddlv"; widen = 1; break;
+    case 0x23: m = "uaddlv"; widen = 1; break;
+    case 0x0a: m = "smaxv"; break;
+    case 0x1a: m = "sminv"; break;
+    case 0x2a: m = "umaxv"; break;
+    case 0x3a: m = "uminv"; break;
+    case 0x1b: m = "addv"; break;
+    default: return 0;
+    }
+    if (size == 3 || (size == 2 && !q))
+        return 0;
+    const char *arr = vec_arr(size, q);
+    if (!arr)
+        return 0;
+    static const char sc[4] = {'b', 'h', 's', 'd'};
+    char dc = sc[size + (unsigned)widen];
+    snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+    op(o, "%c%u, v%u", dc, rd, rn);
+    return 1;
+}
+
+static int dec_simd_copy(uint32_t w, arm64_insn *o)
+{
+    unsigned q = BIT(w, 30), opbit = BIT(w, 29), imm5 = BITS(w, 20, 16);
+    unsigned imm4 = BITS(w, 14, 11), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    if (imm5 == 0)
+        return 0;
+    unsigned tz = 0;
+    while (!((imm5 >> tz) & 1u))
+        tz++;
+    if (tz > 3)
+        return 0;
+    unsigned idx = imm5 >> (tz + 1);
+    static const char el[4] = {'b', 'h', 's', 'd'};
+
+    if (opbit == 1) { /* ins (element) -> mov.<T> Vd[idx1], Vn[idx2] */
+        if (!q)
+            return 0;
+        unsigned idx2 = imm4 >> tz;
+        if (imm4 & ((1u << tz) - 1u))
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "mov.%c", el[tz]);
+        op(o, "v%u[%u], v%u[%u]", rd, idx, rn, idx2);
+        return 1;
+    }
+    switch (imm4) {
+    case 0: { /* dup (element) */
+        const char *arr = vec_arr(tz, q);
+        if (!arr)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "dup.%s", arr);
+        op(o, "v%u, v%u[%u]", rd, rn, idx);
+        return 1;
+    }
+    case 1: { /* dup (general) */
+        const char *arr = vec_arr(tz, q);
+        if (!arr || idx != 0)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "dup.%s", arr);
+        op(o, "v%u, %s", rd, gpr(rn, tz == 3, ZR));
+        return 1;
+    }
+    case 3: { /* ins (general) -> mov.<T> Vd[idx], Rn */
+        if (!q)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "mov.%c", el[tz]);
+        op(o, "v%u[%u], %s", rd, idx, gpr(rn, tz == 3, ZR));
+        return 1;
+    }
+    case 5: /* smov */
+        if ((q && tz >= 3) || (!q && tz >= 2))
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "smov.%c", el[tz]);
+        op(o, "%s, v%u[%u]", gpr(rd, q, ZR), rn, idx);
+        return 1;
+    case 7: /* umov (alias mov for s/d) */
+        if ((q && tz != 3) || (!q && tz == 3))
+            return 0;
+        if (tz >= 2)
+            snprintf(o->mnemonic, sizeof o->mnemonic, "mov.%c", el[tz]);
+        else
+            snprintf(o->mnemonic, sizeof o->mnemonic, "umov.%c", el[tz]);
+        op(o, "%s, v%u[%u]", gpr(rd, q, ZR), rn, idx);
+        return 1;
+    }
+    return 0;
+}
+
+static int dec_simd_3same(uint32_t w, arm64_insn *o)
+{
+    unsigned q = BIT(w, 30), u = BIT(w, 29), size = BITS(w, 23, 22);
+    unsigned rm = BITS(w, 20, 16), opc = BITS(w, 15, 11), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+    unsigned key = (u << 5) | opc;
+
+    /* Bitwise logic (opcode 0x03): size selects operation, arrangement is always 8b/16b. */
+    if (opc == 0x03) {
+        static const char *const logic[2][4] = {
+            {"and", "bic", "orr", "orn"},
+            {"eor", "bsl", "bit", "bif"},
+        };
+        const char *arr = q ? "16b" : "8b";
+        if (!u && size == 2 && rn == rm) {
+            snprintf(o->mnemonic, sizeof o->mnemonic, "mov.%s", arr);
+            op(o, "v%u, v%u", rd, rn);
+            return 1;
+        }
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", logic[u][size], arr);
+        op(o, "v%u, v%u, v%u", rd, rn, rm);
+        return 1;
+    }
+
+    /* FP 3-same instructions (opcode 0x18..0x1f): bit 23 selects sub-op, bit 22 selects s/d. */
+    if (opc >= 0x18) {
+        static const char *const fp_ops[2][2][8] = {
+            {{"fmaxnm", "fmla", "fadd", "fmulx", "fcmeq", NULL,    "fmax", "frecps"},
+             {"fminnm", "fmls", "fsub", NULL,    NULL,    NULL,    "fmin", "frsqrts"}},
+            {{"fmaxnmp", NULL,  "faddp", "fmul",  "fcmge", "facge", "fmaxp", "fdiv"},
+             {"fminnmp", NULL,  "fabd",  NULL,    "fcmgt", "facgt", "fminp", NULL}},
+        };
+        unsigned hi = (size >> 1) & 1u, sz = size & 1u;
+        const char *m = fp_ops[u][hi][opc - 0x18];
+        if (!m)
+            return 0;
+        const char *arr = fp_vec_arr(sz, q);
+        if (!arr)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+        op(o, "v%u, v%u, v%u", rd, rn, rm);
+        return 1;
+    }
+
+    static const char *const int_ops[2][24] = {
+        {
+            [0x00] = "shadd",  [0x01] = "sqadd",  [0x02] = "srhadd", [0x04] = "shsub",
+            [0x05] = "sqsub",  [0x06] = "cmgt",   [0x07] = "cmge",   [0x08] = "sshl",
+            [0x09] = "sqshl",  [0x0a] = "srshl",  [0x0b] = "sqrshl", [0x0c] = "smax",
+            [0x0d] = "smin",   [0x0e] = "sabd",   [0x0f] = "saba",   [0x10] = "add",
+            [0x11] = "cmtst",  [0x12] = "mla",    [0x13] = "mul",    [0x14] = "smaxp",
+            [0x15] = "sminp",  [0x17] = "addp",
+        },
+        {
+            [0x00] = "uhadd",  [0x01] = "uqadd",  [0x02] = "urhadd", [0x04] = "uhsub",
+            [0x05] = "uqsub",  [0x06] = "cmhi",   [0x07] = "cmhs",   [0x08] = "ushl",
+            [0x09] = "uqshl",  [0x0a] = "urshl",  [0x0b] = "uqrshl", [0x0c] = "umax",
+            [0x0d] = "umin",   [0x0e] = "uabd",   [0x0f] = "uaba",   [0x10] = "sub",
+            [0x11] = "cmeq",   [0x12] = "mls",    [0x13] = "pmul",   [0x14] = "umaxp",
+            [0x15] = "uminp",
+        },
+    };
+    const char *m = opc < 24 ? int_ops[u][opc] : NULL;
+    if (!m)
+        return 0;
+    /* Some integer 3-same ops disallow size==3 (2d) or only allow size==0 (pmul). */
+    if (key == 0x33 && size != 0) /* pmul: 8b/16b only */
+        return 0;
+    if (size == 3 && (opc == 0x00 || opc == 0x02 || opc == 0x04 || opc == 0x0c || opc == 0x0d ||
+                      opc == 0x0e || opc == 0x0f || opc == 0x12 || opc == 0x13 || opc == 0x14 ||
+                      opc == 0x15))
+        return 0;
+    const char *arr = vec_arr(size, q);
+    if (!arr)
+        return 0;
+    snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+    op(o, "v%u, v%u, v%u", rd, rn, rm);
+    return 1;
+}
+
+static int dec_simd(uint32_t w, arm64_insn *o)
+{
+    if (BIT(w, 31))
+        return 0;
+    if (BIT(w, 24))
+        return dec_simd_mod_imm(w, o);
+
+    unsigned q = BIT(w, 30), u = BIT(w, 29), size = BITS(w, 23, 22);
+    unsigned rm = BITS(w, 20, 16), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+
+    /* AdvSIMD table lookup: tbl / tbx */
+    if (!u && size == 0 && !BIT(w, 21) && !BIT(w, 15) && BITS(w, 11, 10) == 0) {
+        unsigned len = BITS(w, 14, 13) + 1u;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", BIT(w, 12) ? "tbx" : "tbl", q ? "16b" : "8b");
+        op(o, "v%u, { v%u", rd, rn);
+        for (unsigned i = 1; i < len; i++)
+            op(o, ", v%u", (rn + i) & 31u);
+        op(o, " }, v%u", rm);
+        return 1;
+    }
+
+    /* AdvSIMD permute: uzp1/trn1/zip1/uzp2/trn2/zip2 */
+    if (!u && !BIT(w, 21) && !BIT(w, 15) && BITS(w, 11, 10) == 2) {
+        static const char *const perm[8] = {
+            NULL, "uzp1", "trn1", "zip1", NULL, "uzp2", "trn2", "zip2",
+        };
+        const char *m = perm[BITS(w, 14, 12)];
+        const char *arr = vec_arr(size, q);
+        if (!m || !arr)
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", m, arr);
+        op(o, "v%u, v%u, v%u", rd, rn, rm);
+        return 1;
+    }
+
+    /* AdvSIMD extract: ext */
+    if (u && size == 0 && !BIT(w, 21) && !BIT(w, 15) && !BIT(w, 10)) {
+        unsigned imm4 = BITS(w, 14, 11);
+        if (!q && (imm4 & 8u))
+            return 0;
+        snprintf(o->mnemonic, sizeof o->mnemonic, "ext.%s", q ? "16b" : "8b");
+        op(o, "v%u, v%u, v%u, #0x%x", rd, rn, rm, imm4);
+        return 1;
+    }
+
+    /* AdvSIMD copy: dup / mov (ins) / umov / smov */
+    if (size == 0 && !BIT(w, 21) && !BIT(w, 15) && BIT(w, 10))
+        return dec_simd_copy(w, o);
+
+    /* AdvSIMD two-register miscellaneous */
+    if (BITS(w, 21, 17) == 0x10 && BITS(w, 11, 10) == 2)
+        return dec_simd_2misc(w, 0, o);
+
+    /* AdvSIMD across lanes */
+    if (BITS(w, 21, 17) == 0x18 && BITS(w, 11, 10) == 2)
+        return dec_simd_across(w, o);
+
+    /* AdvSIMD three same */
+    if (BIT(w, 21) && BIT(w, 10))
+        return dec_simd_3same(w, o);
+
+    return 0;
+}
+
+static int dec_scalar_simd(uint32_t w, arm64_insn *o)
+{
+    if (BIT(w, 31) || !BIT(w, 30) || BIT(w, 24))
+        return 0;
+    /* AdvSIMD scalar copy: dup scalar -> mov <V>d, Vn[idx] */
+    if (!BIT(w, 29) && BITS(w, 23, 21) == 0 && BITS(w, 15, 10) == 1) {
+        unsigned imm5 = BITS(w, 20, 16), rn = BITS(w, 9, 5), rd = BITS(w, 4, 0);
+        if (imm5 == 0)
+            return 0;
+        unsigned tz = 0;
+        while (!((imm5 >> tz) & 1u))
+            tz++;
+        if (tz > 3)
+            return 0;
+        static const char el[4] = {'b', 'h', 's', 'd'};
+        mn(o, "mov");
+        op(o, "%c%u, v%u[%u]", el[tz], rd, rn, imm5 >> (tz + 1));
+        return 1;
+    }
+    /* AdvSIMD scalar two-register miscellaneous */
+    if (BITS(w, 21, 17) == 0x10 && BITS(w, 11, 10) == 2)
+        return dec_simd_2misc(w, 1, o);
+    return 0;
+}
+
 int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
 {
     memset(o, 0, sizeof *o);
@@ -1106,6 +1790,12 @@ int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
     case 0xc:
     case 0xe:
         ok = dec_ldst(w, pc, o);
+        break;
+    case 0x7:
+        ok = dec_simd(w, o);
+        break;
+    case 0xf:
+        ok = BIT(w, 30) ? dec_scalar_simd(w, o) : dec_fp(w, o);
         break;
     }
     if (ok)
