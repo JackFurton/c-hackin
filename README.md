@@ -32,16 +32,17 @@ disasm     arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]
 
 Fat binaries pick the host's slice by default; `-a x86_64` picks another.
 
-`disasm` covers the integer ISA: branches, PAC, LSE atomics, loads and stores
-(including SIMD registers), and data processing. Its output is meant to be
-diffed against llvm-objdump, and on random words nothing it decodes differs.
-On /bin/zsh it decodes 99.7% of instructions. The rest, mostly SIMD and
-floating point, print as `.word` for now.
+`disasm` covers the integer ISA (branches, PAC, LSE atomics, loads/stores, data
+processing), scalar floating-point, and core AdvSIMD/NEON (modified immediates,
+copy/permute/extract/table, across-lanes, 2-reg misc, and 3-same). Its output is
+meant to be diffed against llvm-objdump, and on random words nothing it decodes
+differs. On `/bin/zsh` it decodes 99.99% of instructions (3 real instructions
+left as `.word`).
 
 ## Roadmap
 
-1. Mach-O loader: done
-2. ARM64 disassembler, differential-tested against `llvm-objdump`: integer ISA done, SIMD/FP next
+1. Mach-O loader: done (fat/thin, symbols, function starts, exports trie)
+2. ARM64 disassembler, differential-tested against `llvm-objdump`: integer, scalar FP, and core AdvSIMD/NEON done
 3. Chained fixups and stubs: done (`pry imports`, stub calls resolve in `disasm`)
 4. Function discovery, basic blocks, CFG, xrefs
 5. ELF loader, x86-64 decoder
