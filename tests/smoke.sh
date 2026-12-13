@@ -48,6 +48,10 @@ check "imports match dyld_info" \
          <("$PRY" imports $S | awk '/^(0x|-)/ { sub(/^0x0*/, "0x", $2); print tolower($2), $3 }' | sort)
 check "imports survive strip" diff <("$PRY" imports $S) <("$PRY" imports $S.stripped)
 check "arm64e auth stubs resolve" grep -qE '0x[0-9a-f]+ +0x[0-9a-f]+ +_strcoll +\(libSystem\.B\.dylib\)' <("$PRY" imports /bin/ls)
+check "xrefs finds string via adrp+add" bash -c 'a=$("'"$PRY"'" strings -a "'"$S"'" | awk "/hunter2/ {print \$1}"); "'"$PRY"'" xrefs "'"$S"'" "$a" | grep -qE "data +_check\+0x"'
+check "xrefs finds calls to local function" grep -qE 'call +_main\+0x.+bl +0x[0-9a-f]+ <_check>' <("$PRY" xrefs $S _check)
+check "xrefs finds calls to imported stub" grep -qE 'call +_check\+0x.+bl +0x[0-9a-f]+ <_strcmp>' <("$PRY" xrefs $S _strcmp)
+check "xrefs finds GOT data read in /bin/ls" grep -qE 'read +sub_[0-9a-f]+\+0x' <("$PRY" xrefs /bin/ls ___stderrp)
 check "disasm refuses x86_64" bash -c "! '$PRY' -a x86_64 disasm /bin/ls 2>/dev/null"
 check "fat file picks requested slice" grep -qE '^arch +x86_64$' <("$PRY" -a x86_64 info /bin/ls)
 check "missing slice is an error" bash -c "! '$PRY' -a i386 info /bin/ls"

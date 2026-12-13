@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "analysis.h"
 #include "arm64.h"
 #include "macho.h"
 
@@ -1037,6 +1038,159 @@ static int cmd_disasm(const macho *m, int argc, char **argv)
     return rc;
 }
 
+static int resolve_xref_target(const macho *m, const labels *L, const char *arg, uint64_t *addr)
+{
+    if (isdigit((unsigned char)arg[0])) {
+        char *end;
+        *addr = strtoull(arg, &end, 0);
+        if (*end) {
+            fprintf(stderr, "pry: bad address %s\n", arg);
+            return -1;
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < L->n; i++) {
+        if (L->v[i].name && strcmp(L->v[i].name, arg) == 0) {
+            *addr = L->v[i].addr;
+            return 0;
+        }
+    }
+    macho_fixup *fixups = NULL;
+    size_t nfixups = 0;
+    if (macho_chained_fixups(m, &fixups, &nfixups) == 0) {
+        for (size_t i = 0; i < nfixups; i++) {
+            if (fixups[i].is_bind && fixups[i].name && strcmp(fixups[i].name, arg) == 0) {
+                *addr = fixups[i].addr;
+                free(fixups);
+                return 0;
+            }
+        }
+        free(fixups);
+    }
+    fprintf(stderr, "pry: no symbol or address %s\n", arg);
+    return -1;
+}
+
+static void format_location(const macho *m, const labels *L, uint64_t addr, char *buf, size_t sz)
+{
+    const struct section_64 *sec = macho_section_at_vm(m, addr);
+    const label *l = label_before(L, addr);
+    if (l && (!sec || l->addr >= sec->addr)) {
+        if (l->name) {
+            if (addr == l->addr)
+                snprintf(buf, sz, "%s", l->name);
+            else
+                snprintf(buf, sz, "%s+0x%" PRIx64, l->name, addr - l->addr);
+        } else {
+            if (addr == l->addr)
+                snprintf(buf, sz, "sub_%" PRIx64, l->addr);
+            else
+                snprintf(buf, sz, "sub_%" PRIx64 "+0x%" PRIx64, l->addr, addr - l->addr);
+        }
+    } else if (sec) {
+        if (addr == sec->addr)
+            snprintf(buf, sz, "%.16s", sec->sectname);
+        else
+            snprintf(buf, sz, "%.16s+0x%" PRIx64, sec->sectname, addr - sec->addr);
+    } else {
+        snprintf(buf, sz, "0x%" PRIx64, addr);
+    }
+}
+
+static void preview_target_string(const macho *m, uint64_t addr)
+{
+    const struct section_64 *sec = macho_section_at_vm(m, addr);
+    if (!sec || is_code(sec))
+        return;
+    uint64_t avail;
+    const uint8_t *p = macho_vm_bytes(m, addr, &avail);
+    if (!p || !avail)
+        return;
+    uint64_t max = sec->addr + sec->size - addr;
+    if (avail > max)
+        avail = max;
+    uint64_t len = 0;
+    while (len < avail && len < 64 && p[len] && (is_printable_str(p[len]) || p[len] == '\n' || p[len] == '\r'))
+        len++;
+    if (len >= 2 && (len == 64 || (len < avail && p[len] == 0))) {
+        fputs("  ", stdout);
+        print_escaped(p, len);
+    }
+}
+
+static int cmd_xrefs(const macho *m, int argc, char **argv)
+{
+    if (argc < 1) {
+        fprintf(stderr, "usage: pry xrefs <file> <addr | symbol>\n");
+        return 2;
+    }
+    if (m->hdr->cputype != CPU_TYPE_ARM64) {
+        fprintf(stderr, "pry: xrefs only supports arm64 so far, this is %s\n",
+                macho_arch_name(m->hdr->cputype, m->hdr->cpusubtype));
+        return 1;
+    }
+    labels L = build_labels(m);
+    if (!L.v) {
+        fprintf(stderr, "pry: out of memory\n");
+        return 1;
+    }
+
+    uint64_t target;
+    if (resolve_xref_target(m, &L, argv[0], &target) < 0) {
+        free_labels(&L);
+        return 1;
+    }
+
+    macho_xref *xrefs = NULL;
+    size_t n = 0;
+    if (macho_xrefs(m, 1, target, &xrefs, &n) < 0) {
+        fprintf(stderr, "pry: out of memory\n");
+        free_labels(&L);
+        return 1;
+    }
+
+    printf("target  0x%" PRIx64, target);
+    const label *tl = label_before(&L, target);
+    const struct section_64 *tsec = macho_section_at_vm(m, target);
+    if (tl && tl->addr == target) {
+        fputs("  ", stdout);
+        print_label_name(tl);
+    } else if (tsec) {
+        printf("  %.16s,%.16s", tsec->segname, tsec->sectname);
+    }
+    preview_target_string(m, target);
+    putchar('\n');
+
+    if (n) {
+        printf("\n%-18s  %-6s  %-22s  %s\n", "ADDRESS", "KIND", "LOCATION", "INSTRUCTION");
+        for (size_t i = 0; i < n; i++) {
+            char loc[64];
+            format_location(m, &L, xrefs[i].from, loc, sizeof loc);
+            printf("0x%016" PRIx64 "  %-6s  %-22s  ", xrefs[i].from, xref_kind_name(xrefs[i].kind), loc);
+
+            uint64_t avail;
+            const uint8_t *p = macho_vm_bytes(m, xrefs[i].from, &avail);
+            if (p && avail >= 4) {
+                uint32_t word = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+                                (uint32_t)p[3] << 24;
+                arm64_insn in;
+                arm64_decode(word, xrefs[i].from, &in);
+                if (in.operands[0])
+                    printf("%-8s %s", in.mnemonic, in.operands);
+                else
+                    fputs(in.mnemonic, stdout);
+                if (in.has_target)
+                    print_symbolic(m, &L, in.target);
+            }
+            putchar('\n');
+        }
+    }
+    printf("\n%zu %s\n", n, n == 1 ? "xref" : "xrefs");
+    free(xrefs);
+    free_labels(&L);
+    return 0;
+}
+
 static const struct {
     const char *name;
     int (*fn)(const macho *, int, char **);
@@ -1053,6 +1207,7 @@ static const struct {
     {"strings",  NULL,         cmd_strings_raw, "C string literals (-a scans all data sections, -n min)"},
     {"hex",      cmd_hex,      NULL,            "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},
     {"disasm",   cmd_disasm,   NULL,            "arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]"},
+    {"xrefs",    cmd_xrefs,    NULL,            "cross-references to an address or symbol"},
 };
 
 static void usage(FILE *f)

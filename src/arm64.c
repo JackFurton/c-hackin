@@ -141,10 +141,22 @@ static int dec_dp_imm(uint32_t w, uint64_t pc, arm64_insn *o)
         mn(o, sf ? "adrp" : "adr");
         op(o, "%s, ", gpr(rd, 1, ZR));
         target(o, sf ? (pc & ~0xfffull) + ((uint64_t)off << 12) : pc + (uint64_t)off);
+        o->ref_kind = sf ? ARM64_REF_ADRP : ARM64_REF_ADR;
+        o->ref_rd = (uint8_t)rd;
+        if (rd < 31)
+            o->dst_gpr = (int8_t)rd;
         return 1;
     }
     case 2: { /* add/sub immediate */
         unsigned sub = BIT(w, 30), s = BIT(w, 29), sh = BIT(w, 22), imm12 = BITS(w, 21, 10);
+        if (rd < 31)
+            o->dst_gpr = (int8_t)rd;
+        if (sf && !sub && !s) {
+            o->ref_kind = ARM64_REF_ADD_IMM;
+            o->ref_rd = (uint8_t)rd;
+            o->ref_rn = (uint8_t)rn;
+            o->ref_disp = (uint64_t)imm12 << (sh ? 12 : 0);
+        }
         if (!sub && !s && !sh && !imm12 && (rd == 31 || rn == 31)) {
             mn(o, "mov");
             op(o, "%s, %s", gpr(rd, sf, SP), gpr(rn, sf, SP));
@@ -424,6 +436,8 @@ static int dec_exception(uint32_t w, arm64_insn *o)
     }
     if (!name)
         return 0;
+    if (opc == 1 || opc == 2)
+        o->flow = ARM64_FLOW_TRAP;
     mn(o, name);
     if (opc != 5 || imm16)
         imm(o, imm16);
@@ -450,6 +464,7 @@ static int dec_branch_reg(uint32_t w, arm64_insn *o)
             return 0;
         }
         op(o, "%s", gpr(rn, 1, ZR));
+        o->flow = opc ? ARM64_FLOW_ICALL : ARM64_FLOW_INDIRECT;
         return 1;
     }
     case 2:
@@ -457,20 +472,24 @@ static int dec_branch_reg(uint32_t w, arm64_insn *o)
             mn(o, "ret");
             if (rn != 30)
                 op(o, "%s", gpr(rn, 1, ZR));
+            o->flow = ARM64_FLOW_RET;
             return 1;
         }
         if (pac && rn == 31 && op4 == 31) {
             snprintf(o->mnemonic, sizeof o->mnemonic, "ret%s", key);
+            o->flow = ARM64_FLOW_RET;
             return 1;
         }
         return 0;
     case 4:
         if (op3 == 0 && rn == 31 && op4 == 0) {
             mn(o, "eret");
+            o->flow = ARM64_FLOW_RET;
             return 1;
         }
         if (pac && rn == 31 && op4 == 31) {
             snprintf(o->mnemonic, sizeof o->mnemonic, "eret%s", key);
+            o->flow = ARM64_FLOW_RET;
             return 1;
         }
         return 0;
@@ -486,6 +505,7 @@ static int dec_branch_reg(uint32_t w, arm64_insn *o)
             return 0;
         snprintf(o->mnemonic, sizeof o->mnemonic, "%s%s", opc == 8 ? "br" : "blr", key);
         op(o, "%s, %s", gpr(rn, 1, ZR), gpr(op4, 1, SP));
+        o->flow = opc == 9 ? ARM64_FLOW_ICALL : ARM64_FLOW_INDIRECT;
         return 1;
     }
     return 0;
@@ -498,6 +518,7 @@ static int dec_branch_sys(uint32_t w, uint64_t pc, arm64_insn *o)
     if ((op0 & 3) == 0) { /* b, bl: 26-bit word offset, +-128MB */
         mn(o, op0 ? "bl" : "b");
         target(o, pc + (uint64_t)(sext(BITS(w, 25, 0), 26) * 4));
+        o->flow = op0 ? ARM64_FLOW_CALL : ARM64_FLOW_BRANCH;
         return 1;
     }
     if ((op0 & 3) == 1) {
@@ -514,6 +535,7 @@ static int dec_branch_sys(uint32_t w, uint64_t pc, arm64_insn *o)
             op(o, ", ");
             target(o, pc + (uint64_t)(sext(BITS(w, 18, 5), 14) * 4));
         }
+        o->flow = ARM64_FLOW_COND;
         return 1;
     }
     if (op0 == 2) {
@@ -521,6 +543,7 @@ static int dec_branch_sys(uint32_t w, uint64_t pc, arm64_insn *o)
             return 0;
         snprintf(o->mnemonic, sizeof o->mnemonic, "%s.%s", BIT(w, 4) ? "bc" : "b", conds[BITS(w, 3, 0)]);
         target(o, pc + (uint64_t)(sext(BITS(w, 23, 5), 19) * 4));
+        o->flow = ARM64_FLOW_COND;
         return 1;
     }
     if (op0 == 6) {
@@ -870,10 +893,20 @@ static int dec_ldst_reg(uint32_t w, arm64_insn *o)
     if (BIT(w, 24)) { /* unsigned 12-bit offset, scaled by the access size */
         if (!ldst_reg_kind(size, v, opc, &k))
             return 0;
+        uint64_t disp = (uint64_t)BITS(w, 21, 10) << k.scale;
         mn(o, k.name);
         ldst_rt(o, &k, rt);
         op(o, ", ");
-        mem_imm(o, rn, (int64_t)BITS(w, 21, 10) << k.scale, 0);
+        mem_imm(o, rn, (int64_t)disp, 0);
+        if (k.rclass != 'p') {
+            o->ref_kind = ARM64_REF_MEM_UOFF;
+            o->ref_rn = (uint8_t)rn;
+            o->ref_rd = (!v && rt < 31) ? (uint8_t)rt : 31;
+            o->ref_store = k.name[0] == 's';
+            o->ref_disp = disp;
+            if (!v && !o->ref_store && rt < 31)
+                o->dst_gpr = (int8_t)rt;
+        }
         return 1;
     }
 
@@ -893,6 +926,8 @@ static int dec_ldst_reg(uint32_t w, arm64_insn *o)
         ldst_rt(o, &k, rt);
         op(o, ", ");
         mem_imm(o, rn, off, idx == 1 ? 1 : idx == 3 ? 2 : 0);
+        if (!v && k.rclass != 'p' && k.name[0] == 'l' && rt < 31)
+            o->dst_gpr = (int8_t)rt;
         return 1;
     }
 
@@ -924,6 +959,8 @@ static int dec_ldst_reg(uint32_t w, arm64_insn *o)
                 op(o, " #%u", k.scale);
         }
         op(o, "]");
+        if (!v && k.rclass != 'p' && k.name[0] == 'l' && rt < 31)
+            o->dst_gpr = (int8_t)rt;
         return 1;
     }
 
@@ -1065,6 +1102,11 @@ static int dec_ldst(uint32_t w, uint64_t pc, arm64_insn *o)
             op(o, "%s", gpr(rt, opc != 0, ZR));
         op(o, ", ");
         target(o, pc + (uint64_t)(sext(BITS(w, 23, 5), 19) * 4));
+        if (v || opc != 3) {
+            o->ref_kind = ARM64_REF_LIT_LOAD;
+            if (!v && rt < 31)
+                o->dst_gpr = (int8_t)rt;
+        }
         return 1;
     }
     case 5:
@@ -1762,6 +1804,9 @@ static int dec_scalar_simd(uint32_t w, arm64_insn *o)
 int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
 {
     memset(o, 0, sizeof *o);
+    o->ref_rd = 31;
+    o->ref_rn = 31;
+    o->dst_gpr = -1;
     int ok = 0;
 
     /* Bits 28:25 pick the top-level encoding group (Arm ARM C4.1). */
@@ -1770,12 +1815,15 @@ int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
         if (BITS(w, 31, 29) == 0 && BITS(w, 24, 16) == 0) {
             mn(o, "udf");
             imm(o, BITS(w, 15, 0));
+            o->flow = ARM64_FLOW_TRAP;
             ok = 1;
         }
         break;
     case 0x8:
     case 0x9:
         ok = dec_dp_imm(w, pc, o);
+        if (ok && o->dst_gpr < 0 && BITS(w, 4, 0) < 31)
+            o->dst_gpr = (int8_t)BITS(w, 4, 0);
         break;
     case 0xa:
     case 0xb:
@@ -1784,6 +1832,8 @@ int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
     case 0x5:
     case 0xd:
         ok = dec_dp_reg(w, o);
+        if (ok && BITS(w, 4, 0) < 31 && !(BIT(w, 28) && BITS(w, 24, 21) == 2 && !BIT(w, 11)))
+            o->dst_gpr = (int8_t)BITS(w, 4, 0);
         break;
     case 0x4:
     case 0x6:
@@ -1802,6 +1852,9 @@ int arm64_decode(uint32_t w, uint64_t pc, arm64_insn *o)
         return 0;
 
     memset(o, 0, sizeof *o);
+    o->ref_rd = 31;
+    o->ref_rn = 31;
+    o->dst_gpr = -1;
     mn(o, ".word");
     op(o, "0x%08x", w);
     return -1;
