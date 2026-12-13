@@ -36,6 +36,21 @@ static uint64_t be64(const uint8_t *p)
     return (uint64_t)be32(p) << 32 | be32(p + 4);
 }
 
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+    return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
+}
+
 /* Every read of file data goes through a bounds check: binaries are hostile input. */
 const void *macho_at(const macho *m, uint64_t off, uint64_t len)
 {
@@ -204,6 +219,14 @@ static int index_load_command(macho *m, const struct load_command *lc)
         if (!macho_at(m, ld->dataoff, ld->datasize))
             return fail(m, "LC_FUNCTION_STARTS data extends past end of file");
         m->function_starts = ld;
+        return 0;
+    }
+    case LC_DYLD_CHAINED_FIXUPS: {
+        NEED(struct linkedit_data_command);
+        const struct linkedit_data_command *ld = (const void *)lc;
+        if (!macho_at(m, ld->dataoff, ld->datasize))
+            return fail(m, "LC_DYLD_CHAINED_FIXUPS data extends past end of file");
+        m->chained_fixups = ld;
         return 0;
     }
     }
@@ -503,5 +526,385 @@ int macho_function_starts(const macho *m, uint64_t **out, size_t *count)
         }
         (*out)[(*count)++] = addr;
     }
+    return 0;
+}
+
+typedef struct {
+    const char *name;
+    int32_t     lib_ordinal;
+    int64_t     addend;
+    int         weak;
+} chained_import;
+
+static int read_chained_import(const uint8_t *imps, uint32_t fmt, uint32_t idx,
+                               const char *syms, size_t syms_len, chained_import *out)
+{
+    uint32_t name_off;
+    switch (fmt) {
+    case DYLD_CHAINED_IMPORT: {
+        uint32_t w = le32(imps + (size_t)idx * 4);
+        out->lib_ordinal = (int8_t)(w & 0xffu);
+        out->weak = (int)((w >> 8) & 1u);
+        name_off = w >> 9;
+        out->addend = 0;
+        break;
+    }
+    case DYLD_CHAINED_IMPORT_ADDEND: {
+        uint32_t w0 = le32(imps + (size_t)idx * 8);
+        uint32_t w1 = le32(imps + (size_t)idx * 8 + 4);
+        out->lib_ordinal = (int8_t)(w0 & 0xffu);
+        out->weak = (int)((w0 >> 8) & 1u);
+        name_off = w0 >> 9;
+        out->addend = (int32_t)w1;
+        break;
+    }
+    case DYLD_CHAINED_IMPORT_ADDEND64: {
+        uint64_t w0 = le64(imps + (size_t)idx * 16);
+        uint64_t w1 = le64(imps + (size_t)idx * 16 + 8);
+        out->lib_ordinal = (int16_t)(w0 & 0xffffu);
+        out->weak = (int)((w0 >> 16) & 1u);
+        name_off = (uint32_t)(w0 >> 32);
+        out->addend = (int64_t)w1;
+        break;
+    }
+    default:
+        return -1;
+    }
+    if (name_off >= syms_len || !memchr(syms + name_off, 0, syms_len - name_off))
+        out->name = "<bad import>";
+    else
+        out->name = syms + name_off;
+    return 0;
+}
+
+static int cmp_fixup(const void *a, const void *b)
+{
+    const macho_fixup *x = a, *y = b;
+    if (x->addr != y->addr)
+        return x->addr < y->addr ? -1 : 1;
+    return 0;
+}
+
+static int cmp_stub(const void *a, const void *b)
+{
+    const macho_stub *x = a, *y = b;
+    if (x->addr != y->addr)
+        return x->addr < y->addr ? -1 : 1;
+    return 0;
+}
+
+/*
+ * LC_DYLD_CHAINED_FIXUPS encodes every rebase and import bind by threading
+ * intrusive linked lists through the pointer slots themselves (one chain per
+ * page in each fixed-up segment).
+ */
+int macho_chained_fixups(const macho *m, macho_fixup **out, size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+    if (!m->chained_fixups)
+        return 0;
+
+    const uint8_t *blob = m->base + m->chained_fixups->dataoff;
+    size_t blen = m->chained_fixups->datasize;
+    if (blen < sizeof(struct dyld_chained_fixups_header))
+        return -1;
+
+    struct dyld_chained_fixups_header hdr;
+    memcpy(&hdr, blob, sizeof hdr);
+    if (hdr.fixups_version != 0 || hdr.symbols_format != 0)
+        return -1;
+    if (hdr.starts_offset > blen || hdr.imports_offset > blen || hdr.symbols_offset > blen)
+        return -1;
+
+    size_t imp_stride;
+    switch (hdr.imports_format) {
+    case DYLD_CHAINED_IMPORT:          imp_stride = 4; break;
+    case DYLD_CHAINED_IMPORT_ADDEND:   imp_stride = 8; break;
+    case DYLD_CHAINED_IMPORT_ADDEND64: imp_stride = 16; break;
+    default: return -1;
+    }
+    if ((uint64_t)hdr.imports_count * imp_stride > blen - hdr.imports_offset)
+        return -1;
+
+    const uint8_t *imps = blob + hdr.imports_offset;
+    const char *syms = (const char *)(blob + hdr.symbols_offset);
+    size_t syms_len = blen - hdr.symbols_offset;
+
+    size_t starts_avail = blen - hdr.starts_offset;
+    if (starts_avail < 4)
+        return -1;
+    const uint8_t *starts = blob + hdr.starts_offset;
+    uint32_t seg_count = le32(starts);
+    if ((uint64_t)seg_count * 4 > starts_avail - 4)
+        return -1;
+
+    uint64_t base_vm = m->text ? m->text->vmaddr : 0;
+    macho_fixup *list = NULL;
+    size_t n = 0, cap = 0;
+
+    for (uint32_t si = 0; si < seg_count && si < (uint32_t)m->nsegs; si++) {
+        uint32_t seg_info_off = le32(starts + 4 + (size_t)si * 4);
+        if (seg_info_off == 0)
+            continue;
+        if (seg_info_off > starts_avail || starts_avail - seg_info_off < 22)
+            goto bad;
+
+        const uint8_t *sp = starts + seg_info_off;
+        uint16_t page_size = le16(sp + 4);
+        uint16_t ptr_fmt = le16(sp + 6);
+        uint16_t page_count = le16(sp + 20);
+        if (page_size < 0x1000 || (page_size & (page_size - 1)) != 0)
+            goto bad;
+        if ((uint64_t)page_count * 2 > starts_avail - seg_info_off - 22)
+            goto bad;
+
+        uint64_t stride;
+        int is_arm64e;
+        switch (ptr_fmt) {
+        case DYLD_CHAINED_PTR_64:
+        case DYLD_CHAINED_PTR_64_OFFSET:
+            stride = 4;
+            is_arm64e = 0;
+            break;
+        case DYLD_CHAINED_PTR_ARM64E:
+        case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+        case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+            stride = 8;
+            is_arm64e = 1;
+            break;
+        case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+        case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+            stride = 4;
+            is_arm64e = 1;
+            break;
+        default:
+            goto bad;
+        }
+
+        const struct segment_command_64 *seg = m->segs[si];
+        for (uint32_t pi = 0; pi < page_count; pi++) {
+            uint16_t pstart = le16(sp + 22 + (size_t)pi * 2);
+            if (pstart == DYLD_CHAINED_PTR_START_NONE || (pstart & DYLD_CHAINED_PTR_START_MULTI))
+                continue;
+            if (pstart >= page_size)
+                goto bad;
+
+            uint64_t page_base = (uint64_t)pi * page_size;
+            if (page_base >= seg->filesize)
+                break;
+            uint64_t page_end = page_base + page_size;
+            uint64_t off = page_base + pstart;
+
+            for (;;) {
+                if (off > seg->filesize || seg->filesize - off < 8 || off >= page_end)
+                    break;
+                uint64_t raw = le64(m->base + seg->fileoff + off);
+                macho_fixup f;
+                memset(&f, 0, sizeof f);
+                f.addr = seg->vmaddr + off;
+
+                uint64_t next;
+                uint32_t ordinal = 0;
+                int64_t inline_addend = 0;
+
+                if (is_arm64e) {
+                    f.is_auth = (int)((raw >> 63) & 1u);
+                    f.is_bind = (int)((raw >> 62) & 1u);
+                    next = (raw >> 51) & 0x7ffu;
+                    if (f.is_bind) {
+                        ordinal = ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+                                      ? (uint32_t)(raw & 0xffffffu)
+                                      : (uint32_t)(raw & 0xffffu);
+                        if (f.is_auth) {
+                            f.key = (uint8_t)((raw >> 49) & 3u);
+                            f.addr_div = (uint8_t)((raw >> 48) & 1u);
+                            f.diversity = (uint16_t)((raw >> 32) & 0xffffu);
+                        } else {
+                            uint64_t a19 = (raw >> 32) & 0x7ffffu;
+                            inline_addend = (int64_t)(a19 ^ 0x40000u) - (int64_t)0x40000;
+                        }
+                    } else if (f.is_auth) {
+                        uint64_t t32 = raw & 0xffffffffu;
+                        f.target = ptr_fmt == DYLD_CHAINED_PTR_ARM64E_FIRMWARE ? t32 : base_vm + t32;
+                        f.key = (uint8_t)((raw >> 49) & 3u);
+                        f.addr_div = (uint8_t)((raw >> 48) & 1u);
+                        f.diversity = (uint16_t)((raw >> 32) & 0xffffu);
+                    } else {
+                        uint64_t t43 = raw & 0x7ffffffffffULL;
+                        uint64_t high8 = (raw >> 43) & 0xffu;
+                        int is_off = ptr_fmt != DYLD_CHAINED_PTR_ARM64E &&
+                                     ptr_fmt != DYLD_CHAINED_PTR_ARM64E_FIRMWARE;
+                        f.target = (is_off ? base_vm + t43 : t43) | (high8 << 56);
+                    }
+                } else {
+                    f.is_bind = (int)((raw >> 63) & 1u);
+                    next = (raw >> 51) & 0xfffu;
+                    if (f.is_bind) {
+                        ordinal = (uint32_t)(raw & 0xffffffu);
+                        inline_addend = (int64_t)((raw >> 24) & 0xffu);
+                    } else {
+                        uint64_t t36 = raw & 0xfffffffffULL;
+                        uint64_t high8 = (raw >> 36) & 0xffu;
+                        uint64_t addr = ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET ? base_vm + t36 : t36;
+                        f.target = addr | (high8 << 56);
+                    }
+                }
+
+                if (f.is_bind) {
+                    if (ordinal >= hdr.imports_count)
+                        goto bad;
+                    chained_import imp;
+                    if (read_chained_import(imps, hdr.imports_format, ordinal, syms, syms_len, &imp) < 0)
+                        goto bad;
+                    f.name = imp.name;
+                    f.lib_ordinal = imp.lib_ordinal;
+                    f.weak = imp.weak;
+                    f.addend = (int64_t)((uint64_t)imp.addend + (uint64_t)inline_addend);
+                }
+
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 64;
+                    macho_fixup *grown = realloc(list, cap * sizeof *list);
+                    if (!grown)
+                        goto bad;
+                    list = grown;
+                }
+                list[n++] = f;
+
+                if (next == 0)
+                    break;
+                uint64_t step = next * stride;
+                if (step > page_end - off || step > seg->filesize - off)
+                    break;
+                off += step;
+            }
+        }
+    }
+
+    if (n > 1)
+        qsort(list, n, sizeof *list, cmp_fixup);
+    *out = list;
+    *count = n;
+    return 0;
+
+bad:
+    free(list);
+    return -1;
+}
+
+static const macho_fixup *find_fixup(const macho_fixup *fixups, size_t n, uint64_t addr)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (fixups[mid].addr < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && fixups[lo].addr == addr ? &fixups[lo] : NULL;
+}
+
+/*
+ * Decode one arm64/arm64e stub to find the GOT slot it loads through:
+ *   __stubs:      adrp x16, page; ldr x16, [x16, #off]; br x16
+ *   __auth_stubs: adrp x17, page; add x17, x17, #off; ldr x16, [x17]; braa x16, x17
+ */
+static int decode_arm64_stub(const uint8_t *code, uint32_t stride, uint64_t stub_addr, uint64_t *got_addr)
+{
+    uint64_t reg[31] = {0};
+    uint32_t known = 0;
+
+    for (uint32_t off = 0; off + 4 <= stride; off += 4) {
+        uint32_t w = le32(code + off);
+        uint64_t pc = stub_addr + off;
+        if ((w & 0x9f000000u) == 0x90000000u) { /* adrp Xd, page */
+            unsigned rd = w & 31u;
+            uint32_t imm21 = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
+            int64_t simm = (int64_t)(imm21 ^ 0x100000u) - (int64_t)0x100000;
+            if (rd < 31) {
+                reg[rd] = (pc & ~0xfffULL) + ((uint64_t)simm << 12);
+                known |= 1u << rd;
+            }
+        } else if ((w & 0xff800000u) == 0x91000000u) { /* add Xd, Xn, #imm12{, lsl #12} */
+            unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+            uint64_t imm12 = (w >> 10) & 0xfffu;
+            if (w & (1u << 22))
+                imm12 <<= 12;
+            if (rd < 31 && rn < 31 && (known & (1u << rn))) {
+                reg[rd] = reg[rn] + imm12;
+                known |= 1u << rd;
+            }
+        } else if ((w & 0xffc00000u) == 0xf9400000u) { /* ldr Xt, [Xn, #pimm] */
+            unsigned rn = (w >> 5) & 31u;
+            uint64_t imm12 = (w >> 10) & 0xfffu;
+            if (rn < 31 && (known & (1u << rn))) {
+                *got_addr = reg[rn] + (imm12 << 3);
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+int macho_stubs(const macho *m, macho_stub **out, size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+    if (m->hdr->cputype != CPU_TYPE_ARM64)
+        return 0;
+
+    macho_fixup *fixups = NULL;
+    size_t nfixups = 0;
+    if (macho_chained_fixups(m, &fixups, &nfixups) < 0)
+        return -1;
+
+    macho_stub *list = NULL;
+    size_t n = 0, cap = 0;
+
+    for (int i = 1; i <= m->nsects; i++) {
+        const struct section_64 *sec = m->sects[i];
+        if ((sec->flags & SECTION_TYPE) != S_SYMBOL_STUBS)
+            continue;
+        uint32_t stride = sec->reserved2;
+        if (stride < 12 || stride > 32 || (stride & 3u) != 0)
+            continue;
+        const uint8_t *data = macho_section_data(m, sec);
+        if (!data)
+            continue;
+
+        for (uint64_t off = 0; off + stride <= sec->size; off += stride) {
+            uint64_t got_addr;
+            if (decode_arm64_stub(data + off, stride, sec->addr + off, &got_addr) < 0)
+                continue;
+            const macho_fixup *f = find_fixup(fixups, nfixups, got_addr);
+            if (!f || !f->is_bind)
+                continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 32;
+                macho_stub *grown = realloc(list, cap * sizeof *list);
+                if (!grown) {
+                    free(list);
+                    free(fixups);
+                    return -1;
+                }
+                list = grown;
+            }
+            list[n++] = (macho_stub){
+                .addr = sec->addr + off,
+                .got_addr = got_addr,
+                .name = f->name,
+                .lib_ordinal = f->lib_ordinal,
+                .weak = f->weak,
+            };
+        }
+    }
+
+    free(fixups);
+    if (n > 1)
+        qsort(list, n, sizeof *list, cmp_stub);
+    *out = list;
+    *count = n;
     return 0;
 }

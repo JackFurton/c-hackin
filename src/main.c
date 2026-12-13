@@ -417,6 +417,90 @@ static int cmd_syms(const macho *m, int argc, char **argv)
     return 0;
 }
 
+static const char *ordinal_dylib(const macho *m, int32_t ord)
+{
+    switch (ord) {
+    case BIND_SPECIAL_DYLIB_SELF:            return "self";
+    case BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE: return "main executable";
+    case BIND_SPECIAL_DYLIB_FLAT_LOOKUP:     return "flat lookup";
+    case BIND_SPECIAL_DYLIB_WEAK_LOOKUP:     return "weak lookup";
+    }
+    return ord >= 1 && ord <= m->ndylibs ? basename_of(m->dylibs[ord].name) : "bad ordinal";
+}
+
+static int stub_cmp_got(const void *a, const void *b)
+{
+    const macho_stub *x = a, *y = b;
+    if (x->got_addr != y->got_addr)
+        return x->got_addr < y->got_addr ? -1 : 1;
+    if (x->addr != y->addr)
+        return x->addr < y->addr ? -1 : 1;
+    return 0;
+}
+
+static const macho_stub *find_stub_for_got(const macho_stub *stubs, size_t n, uint64_t got_addr)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (stubs[mid].got_addr < got_addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && stubs[lo].got_addr == got_addr ? &stubs[lo] : NULL;
+}
+
+static int cmd_imports(const macho *m, int argc, char **argv)
+{
+    (void)argc, (void)argv;
+    if (!m->chained_fixups) {
+        puts("no LC_DYLD_CHAINED_FIXUPS in this binary");
+        return 0;
+    }
+    macho_fixup *fixups = NULL;
+    size_t nfixups = 0;
+    if (macho_chained_fixups(m, &fixups, &nfixups) < 0) {
+        fprintf(stderr, "pry: malformed LC_DYLD_CHAINED_FIXUPS\n");
+        return 1;
+    }
+    macho_stub *stubs = NULL;
+    size_t nstubs = 0;
+    if (macho_stubs(m, &stubs, &nstubs) < 0) {
+        free(fixups);
+        fprintf(stderr, "pry: failed to resolve stubs\n");
+        return 1;
+    }
+    if (nstubs > 1)
+        qsort(stubs, nstubs, sizeof *stubs, stub_cmp_got);
+
+    size_t nbinds = 0, with_stub = 0;
+    printf("%-18s  %-18s  %s\n", "STUB", "GOT", "SYMBOL");
+    for (size_t i = 0; i < nfixups; i++) {
+        const macho_fixup *f = &fixups[i];
+        if (!f->is_bind)
+            continue;
+        const macho_stub *st = find_stub_for_got(stubs, nstubs, f->addr);
+        if (st) {
+            printf("0x%016" PRIx64 "  ", st->addr);
+            with_stub++;
+        } else {
+            printf("%-18s  ", "-");
+        }
+        printf("0x%016" PRIx64 "  %s", f->addr, f->name);
+        if (f->addend > 0)
+            printf("+0x%" PRIx64, (uint64_t)f->addend);
+        else if (f->addend < 0)
+            printf("-0x%" PRIx64, -(uint64_t)f->addend);
+        printf("  (%s)%s\n", ordinal_dylib(m, f->lib_ordinal), f->weak ? " [weak]" : "");
+        nbinds++;
+    }
+    printf("\n%zu imports, %zu with stubs\n", nbinds, with_stub);
+    free(stubs);
+    free(fixups);
+    return 0;
+}
+
 static int cmd_funcs(const macho *m, int argc, char **argv)
 {
     (void)argc, (void)argv;
@@ -584,11 +668,13 @@ static int cmd_hex(const macho *m, int argc, char **argv)
     return 0;
 }
 
-/* Every address worth a name: defined symbols, plus function starts that lost
-   theirs to strip (sym == NULL, printed as sub_<addr>). Sorted, one per address. */
+/* Every address worth a name: defined symbols, resolved import stubs, and
+   function starts that lost theirs to strip (name == NULL, printed as sub_<addr>).
+   Sorted, one per address (higher prio wins). */
 typedef struct {
-    uint64_t         addr;
-    const macho_sym *sym;
+    uint64_t    addr;
+    const char *name;
+    int         prio;
 } label;
 
 typedef struct {
@@ -601,7 +687,7 @@ static int label_cmp(const void *a, const void *b)
     const label *x = a, *y = b;
     if (x->addr != y->addr)
         return x->addr < y->addr ? -1 : 1;
-    return (y->sym != NULL) - (x->sym != NULL);
+    return y->prio - x->prio;
 }
 
 static labels build_labels(const macho *m)
@@ -611,17 +697,29 @@ static labels build_labels(const macho *m)
     if (macho_function_starts(m, &starts, &nstarts) < 0)
         nstarts = 0;
 
-    labels L = {malloc((m->nsorted + nstarts + 1) * sizeof(label)), 0};
+    macho_stub *stubs = NULL;
+    size_t nstubs = 0;
+    if (macho_stubs(m, &stubs, &nstubs) < 0)
+        nstubs = 0;
+
+    labels L = {malloc((m->nsorted + nstubs + nstarts + 1) * sizeof(label)), 0};
     if (!L.v) {
         free(starts);
+        free(stubs);
         return L;
     }
     for (size_t i = 0; i < m->nsorted; i++)
-        if ((m->syms[i].type & N_TYPE) == N_SECT)
-            L.v[L.n++] = (label){m->syms[i].addr, macho_sym_at(m, m->syms[i].addr)};
+        if ((m->syms[i].type & N_TYPE) == N_SECT) {
+            const macho_sym *best = macho_sym_at(m, m->syms[i].addr);
+            if (best)
+                L.v[L.n++] = (label){m->syms[i].addr, best->name, 3};
+        }
+    for (size_t i = 0; i < nstubs; i++)
+        L.v[L.n++] = (label){stubs[i].addr, stubs[i].name, 2};
     for (size_t i = 0; i < nstarts; i++)
-        L.v[L.n++] = (label){starts[i], NULL};
+        L.v[L.n++] = (label){starts[i], NULL, 1};
     free(starts);
+    free(stubs);
 
     qsort(L.v, L.n, sizeof(label), label_cmp);
     size_t out = 0;
@@ -648,8 +746,8 @@ static const label *label_before(const labels *L, uint64_t addr)
 
 static void print_label_name(const label *l)
 {
-    if (l->sym)
-        fputs(l->sym->name, stdout);
+    if (l->name)
+        fputs(l->name, stdout);
     else
         printf("sub_%" PRIx64, l->addr);
 }
@@ -770,6 +868,7 @@ static const struct {
     {"lc",       cmd_lc,       "every load command, in file order"},
     {"sections", cmd_sections, "segments and the sections inside them"},
     {"syms",     cmd_syms,     "symbol table sorted by address, imports with their dylib"},
+    {"imports",  cmd_imports,  "chained fixup imports with GOT and stub addresses"},
     {"funcs",    cmd_funcs,    "function starts, which survive stripping"},
     {"strings",  cmd_strings,  "C string literals with their addresses"},
     {"hex",      cmd_hex,      "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},
