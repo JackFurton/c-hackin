@@ -559,28 +559,99 @@ static void print_escaped(const uint8_t *s, size_t n)
     putchar('"');
 }
 
-static int cmd_strings(const macho *m, int argc, char **argv)
+static int is_code(const struct section_64 *s)
 {
-    (void)argc, (void)argv;
-    for (int i = 1; i <= m->nsects; i++) {
-        const struct section_64 *sec = m->sects[i];
-        if ((sec->flags & SECTION_TYPE) != S_CSTRING_LITERALS)
-            continue;
-        const uint8_t *d = macho_section_data(m, sec);
-        if (!d)
-            continue;
-        for (uint64_t off = 0; off < sec->size;) {
-            uint64_t start = off;
-            while (off < sec->size && d[off])
-                off++;
-            if (off > start) {
-                printf("0x%09" PRIx64 "  %.16s,%-12.16s ", sec->addr + start, sec->segname, sec->sectname);
-                print_escaped(d + start, off - start);
-                putchar('\n');
+    return (s->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0;
+}
+
+static int is_printable_str(uint8_t c)
+{
+    return (c >= 0x20 && c < 0x7f) || c == '\t';
+}
+
+static void print_string_hit(const struct section_64 *sec, uint64_t off, const uint8_t *s, uint64_t len)
+{
+    printf("0x%09" PRIx64 "  %.16s,%-12.16s ", sec->addr + off, sec->segname, sec->sectname);
+    print_escaped(s, len);
+    putchar('\n');
+}
+
+static int cmd_strings_raw(const char *arch, int argc, char **argv)
+{
+    int scan_all = 0;
+    uint64_t min_len = 4;
+    const char *path = NULL;
+    int end_opts = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (!end_opts && !strcmp(argv[i], "--")) {
+            end_opts = 1;
+        } else if (!end_opts && !strcmp(argv[i], "-a")) {
+            scan_all = 1;
+        } else if (!end_opts && !strcmp(argv[i], "-n") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *end;
+            unsigned long long v = strtoull(arg, &end, 0);
+            if (!isdigit((unsigned char)arg[0]) || *end || v == 0) {
+                fprintf(stderr, "pry: bad minimum string length %s\n", arg);
+                return 2;
             }
-            off++;
+            min_len = v;
+        } else if (!end_opts && argv[i][0] == '-') {
+            fprintf(stderr, "usage: pry strings [-a] [-n min] <file>\n");
+            return 2;
+        } else if (!path) {
+            path = argv[i];
+        } else {
+            fprintf(stderr, "usage: pry strings [-a] [-n min] <file>\n");
+            return 2;
         }
     }
+    if (!path) {
+        fprintf(stderr, "usage: pry strings [-a] [-n min] <file>\n");
+        return 2;
+    }
+
+    macho m;
+    if (macho_open(&m, path, arch) < 0) {
+        fprintf(stderr, "pry: %s\n", m.err);
+        return 1;
+    }
+
+    for (int i = 1; i <= m.nsects; i++) {
+        const struct section_64 *sec = m.sects[i];
+        if (!scan_all) {
+            if ((sec->flags & SECTION_TYPE) != S_CSTRING_LITERALS)
+                continue;
+            const uint8_t *d = macho_section_data(&m, sec);
+            if (!d)
+                continue;
+            for (uint64_t off = 0; off < sec->size;) {
+                uint64_t start = off;
+                while (off < sec->size && d[off])
+                    off++;
+                if (off > start)
+                    print_string_hit(sec, start, d + start, off - start);
+                off++;
+            }
+        } else {
+            if (is_code(sec))
+                continue;
+            const uint8_t *d = macho_section_data(&m, sec);
+            if (!d)
+                continue;
+            for (uint64_t off = 0; off < sec->size;) {
+                while (off < sec->size && !is_printable_str(d[off]))
+                    off++;
+                uint64_t start = off;
+                while (off < sec->size && is_printable_str(d[off]))
+                    off++;
+                if (off - start >= min_len)
+                    print_string_hit(sec, start, d + start, off - start);
+            }
+        }
+    }
+    macho_close(&m);
     return 0;
 }
 
@@ -806,11 +877,6 @@ static void disasm(const macho *m, const labels *L, uint64_t addr, uint64_t end,
     }
 }
 
-static int is_code(const struct section_64 *s)
-{
-    return (s->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0;
-}
-
 static int cmd_disasm(const macho *m, int argc, char **argv)
 {
     if (m->hdr->cputype != CPU_TYPE_ARM64) {
@@ -862,17 +928,18 @@ static int cmd_disasm(const macho *m, int argc, char **argv)
 static const struct {
     const char *name;
     int (*fn)(const macho *, int, char **);
+    int (*raw_fn)(const char *, int, char **);
     const char *help;
 } commands[] = {
-    {"info",     cmd_info,     "header, arch, entry point, linked libraries"},
-    {"lc",       cmd_lc,       "every load command, in file order"},
-    {"sections", cmd_sections, "segments and the sections inside them"},
-    {"syms",     cmd_syms,     "symbol table sorted by address, imports with their dylib"},
-    {"imports",  cmd_imports,  "chained fixup imports with GOT and stub addresses"},
-    {"funcs",    cmd_funcs,    "function starts, which survive stripping"},
-    {"strings",  cmd_strings,  "C string literals with their addresses"},
-    {"hex",      cmd_hex,      "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},
-    {"disasm",   cmd_disasm,   "arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]"},
+    {"info",     cmd_info,     NULL,            "header, arch, entry point, linked libraries"},
+    {"lc",       cmd_lc,       NULL,            "every load command, in file order"},
+    {"sections", cmd_sections, NULL,            "segments and the sections inside them"},
+    {"syms",     cmd_syms,     NULL,            "symbol table sorted by address, imports with their dylib"},
+    {"imports",  cmd_imports,  NULL,            "chained fixup imports with GOT and stub addresses"},
+    {"funcs",    cmd_funcs,    NULL,            "function starts, which survive stripping"},
+    {"strings",  NULL,         cmd_strings_raw, "C string literals (-a scans all data sections, -n min)"},
+    {"hex",      cmd_hex,      NULL,            "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},
+    {"disasm",   cmd_disasm,   NULL,            "arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]"},
 };
 
 static void usage(FILE *f)
@@ -906,6 +973,8 @@ int main(int argc, char **argv)
     for (size_t c = 0; c < sizeof commands / sizeof *commands; c++) {
         if (strcmp(commands[c].name, name) != 0)
             continue;
+        if (commands[c].raw_fn)
+            return commands[c].raw_fn(arch, argc - i - 1, argv + i + 1);
         macho m;
         if (macho_open(&m, argv[i + 1], arch) < 0) {
             fprintf(stderr, "pry: %s\n", m.err);

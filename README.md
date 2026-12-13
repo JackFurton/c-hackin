@@ -24,7 +24,7 @@ sections   segments and the sections inside them
 syms       symbol table sorted by address, imports with their dylib
 imports    chained fixup imports with GOT and stub addresses
 funcs      function starts, which survive stripping
-strings    C string literals with their addresses
+strings    C string literals (-a scans all data sections, -n min)
 hex        hexdump: hex <file> <addr | symbol | seg,sect> [len]
 disasm     arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]
 ```
