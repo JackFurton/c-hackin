@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "../src/analysis.h"
 #include "../src/arm64.h"
 #include "../src/macho.h"
 
@@ -63,6 +64,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         (void)sink;
         macho_exports_free(exps, nexps);
     }
+    macho_xref *xrefs;
+    size_t nxrefs;
+    if (macho_xrefs(&m, 0, 0, &xrefs, &nxrefs) == 0)
+        free(xrefs);
     for (int i = 1; i <= m.nsects; i++) {
         const uint8_t *d = macho_section_data(&m, m.sects[i]);
         volatile uint8_t sink = 0;

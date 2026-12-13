@@ -28,6 +28,7 @@ funcs      function starts, which survive stripping
 strings    C string literals (-a scans all data sections, -n min)
 hex        hexdump: hex <file> <addr | symbol | seg,sect> [len]
 disasm     arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]
+xrefs      cross-references to an address or symbol
 ```
 
 Fat binaries pick the host's slice by default; `-a x86_64` picks another.
