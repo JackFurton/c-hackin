@@ -169,3 +169,262 @@ int macho_xrefs(const macho *m, int filter_target, uint64_t target_addr,
     *count = n;
     return 0;
 }
+
+static int push_u64(uint64_t **list, size_t *n, size_t *cap, uint64_t v)
+{
+    if (*n == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 64;
+        uint64_t *grown = realloc(*list, ncap * sizeof *grown);
+        if (!grown)
+            return -1;
+        *list = grown;
+        *cap = ncap;
+    }
+    (*list)[(*n)++] = v;
+    return 0;
+}
+
+static int is_func_code_sec(const struct section_64 *s)
+{
+    return s && is_code_sec(s) && (s->flags & SECTION_TYPE) != S_SYMBOL_STUBS;
+}
+
+int macho_discover_funcs(const macho *m, uint64_t **out, size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+
+    uint64_t *list = NULL;
+    size_t n = 0, cap = 0;
+
+    uint64_t *starts = NULL;
+    size_t nstarts = 0;
+    if (macho_function_starts(m, &starts, &nstarts) == 0) {
+        for (size_t i = 0; i < nstarts; i++)
+            if (is_func_code_sec(macho_section_at_vm(m, starts[i])))
+                if (push_u64(&list, &n, &cap, starts[i]) < 0) {
+                    free(starts);
+                    free(list);
+                    return -1;
+                }
+        free(starts);
+    }
+
+    uint64_t entry;
+    if (m->has_entry && macho_off_to_vm(m, m->entryoff, &entry) == 0 &&
+        is_func_code_sec(macho_section_at_vm(m, entry))) {
+        if (push_u64(&list, &n, &cap, entry) < 0) {
+            free(list);
+            return -1;
+        }
+    }
+
+    for (size_t i = 0; i < m->nsorted; i++) {
+        if ((m->syms[i].type & N_TYPE) != N_SECT)
+            continue;
+        if (is_func_code_sec(macho_section_at_vm(m, m->syms[i].addr))) {
+            if (push_u64(&list, &n, &cap, m->syms[i].addr) < 0) {
+                free(list);
+                return -1;
+            }
+        }
+    }
+
+    macho_export *exps = NULL;
+    size_t nexps = 0;
+    if (macho_exports(m, &exps, &nexps) == 0) {
+        for (size_t i = 0; i < nexps; i++) {
+            if (exps[i].flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
+                continue;
+            if ((exps[i].flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE)
+                continue;
+            if (is_func_code_sec(macho_section_at_vm(m, exps[i].addr))) {
+                if (push_u64(&list, &n, &cap, exps[i].addr) < 0) {
+                    macho_exports_free(exps, nexps);
+                    free(list);
+                    return -1;
+                }
+            }
+        }
+        macho_exports_free(exps, nexps);
+    }
+
+    if (m->hdr->cputype == CPU_TYPE_ARM64) {
+        for (int si = 1; si <= m->nsects; si++) {
+            const struct section_64 *sec = m->sects[si];
+            if (!is_code_sec(sec))
+                continue;
+            const uint8_t *code = macho_section_data(m, sec);
+            if (!code || sec->size < 4)
+                continue;
+            for (uint64_t off = 0; off + 4 <= sec->size; off += 4) {
+                uint64_t pc = sec->addr + off;
+                arm64_insn in;
+                if (arm64_decode(read_u32(code + off), pc, &in) < 0)
+                    continue;
+                if (in.flow == ARM64_FLOW_CALL && in.has_target &&
+                    (in.target & 3u) == 0 && is_func_code_sec(macho_section_at_vm(m, in.target))) {
+                    if (push_u64(&list, &n, &cap, in.target) < 0) {
+                        free(list);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (n > 1) {
+        qsort(list, n, sizeof *list, cmp_u64);
+        size_t uniq = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!uniq || list[uniq - 1] != list[i])
+                list[uniq++] = list[i];
+        n = uniq;
+    }
+    *out = list;
+    *count = n;
+    return 0;
+}
+
+static int find_block_at(const cfg_block *blocks, size_t n, uint64_t addr)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (blocks[mid].start < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && blocks[lo].start == addr ? (int)lo : -1;
+}
+
+void macho_cfg_free(macho_cfg *cfg)
+{
+    free(cfg->blocks);
+    cfg->blocks = NULL;
+    cfg->nblocks = 0;
+}
+
+int macho_build_cfg(const macho *m, uint64_t func_start, uint64_t func_end, macho_cfg *out)
+{
+    memset(out, 0, sizeof *out);
+    if (m->hdr->cputype != CPU_TYPE_ARM64 || func_end <= func_start)
+        return -1;
+
+    uint64_t avail;
+    const uint8_t *code = macho_vm_bytes(m, func_start, &avail);
+    if (!code || avail < 4)
+        return -1;
+    uint64_t span = func_end - func_start;
+    if (span > avail)
+        span = avail;
+    span &= ~3ull;
+    if (span < 4)
+        return -1;
+    func_end = func_start + span;
+
+    /* Pass 1: collect basic block leaders (entry, branch targets, instructions after branches). */
+    uint64_t *leaders = NULL;
+    size_t nlead = 0, cap = 0;
+    if (push_u64(&leaders, &nlead, &cap, func_start) < 0)
+        return -1;
+
+    for (uint64_t off = 0; off + 4 <= span; off += 4) {
+        uint64_t pc = func_start + off;
+        arm64_insn in;
+        arm64_decode(read_u32(code + off), pc, &in);
+        if (in.flow == ARM64_FLOW_COND || in.flow == ARM64_FLOW_BRANCH) {
+            if (in.has_target && in.target >= func_start && in.target < func_end &&
+                ((in.target - func_start) & 3u) == 0) {
+                if (push_u64(&leaders, &nlead, &cap, in.target) < 0) {
+                    free(leaders);
+                    return -1;
+                }
+            }
+            if (pc + 4 < func_end && push_u64(&leaders, &nlead, &cap, pc + 4) < 0) {
+                free(leaders);
+                return -1;
+            }
+        } else if (in.flow == ARM64_FLOW_RET || in.flow == ARM64_FLOW_INDIRECT ||
+                   in.flow == ARM64_FLOW_TRAP) {
+            if (pc + 4 < func_end && push_u64(&leaders, &nlead, &cap, pc + 4) < 0) {
+                free(leaders);
+                return -1;
+            }
+        }
+    }
+
+    qsort(leaders, nlead, sizeof *leaders, cmp_u64);
+    size_t nb = 0;
+    for (size_t i = 0; i < nlead; i++)
+        if (!nb || leaders[nb - 1] != leaders[i])
+            leaders[nb++] = leaders[i];
+
+    cfg_block *blocks = calloc(nb, sizeof *blocks);
+    if (!blocks) {
+        free(leaders);
+        return -1;
+    }
+    for (size_t i = 0; i < nb; i++) {
+        blocks[i].start = leaders[i];
+        blocks[i].end = (i + 1 < nb) ? leaders[i + 1] : func_end;
+        blocks[i].succ[0] = blocks[i].succ[1] = -1;
+    }
+    free(leaders);
+
+    /* Pass 2: connect outgoing edges from each block's terminating instruction. */
+    for (size_t i = 0; i < nb; i++) {
+        uint64_t last_pc = blocks[i].end - 4;
+        arm64_insn in;
+        arm64_decode(read_u32(code + (last_pc - func_start)), last_pc, &in);
+
+        switch (in.flow) {
+        case ARM64_FLOW_COND:
+            if (in.has_target) {
+                blocks[i].succ[blocks[i].nsucc] = find_block_at(blocks, nb, in.target);
+                blocks[i].succ_kind[blocks[i].nsucc] = CFG_EDGE_COND;
+                blocks[i].succ_addr[blocks[i].nsucc] = in.target;
+                blocks[i].nsucc++;
+            }
+            if (i + 1 < nb) {
+                blocks[i].succ[blocks[i].nsucc] = (int)(i + 1);
+                blocks[i].succ_kind[blocks[i].nsucc] = CFG_EDGE_FALLTHROUGH;
+                blocks[i].succ_addr[blocks[i].nsucc] = blocks[i + 1].start;
+                blocks[i].nsucc++;
+            }
+            break;
+        case ARM64_FLOW_BRANCH:
+            if (in.has_target) {
+                blocks[i].succ[0] = find_block_at(blocks, nb, in.target);
+                blocks[i].succ_kind[0] = CFG_EDGE_UNCOND;
+                blocks[i].succ_addr[0] = in.target;
+                blocks[i].nsucc = 1;
+            }
+            break;
+        case ARM64_FLOW_RET:
+            blocks[i].ends_ret = 1;
+            break;
+        case ARM64_FLOW_INDIRECT:
+            blocks[i].ends_indirect = 1;
+            break;
+        case ARM64_FLOW_TRAP:
+            blocks[i].ends_trap = 1;
+            break;
+        default:
+            if (i + 1 < nb) {
+                blocks[i].succ[0] = (int)(i + 1);
+                blocks[i].succ_kind[0] = CFG_EDGE_FALLTHROUGH;
+                blocks[i].succ_addr[0] = blocks[i + 1].start;
+                blocks[i].nsucc = 1;
+            }
+            break;
+        }
+    }
+
+    out->start = func_start;
+    out->end = func_end;
+    out->blocks = blocks;
+    out->nblocks = nb;
+    return 0;
+}

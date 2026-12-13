@@ -1191,6 +1191,158 @@ static int cmd_xrefs(const macho *m, int argc, char **argv)
     return 0;
 }
 
+static void print_dot_escaped(const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '"' || *s == '\\')
+            putchar('\\');
+        putchar(*s);
+    }
+}
+
+static int parse_func_target(const macho *m, const labels *L, const char *arg, uint64_t *addr)
+{
+    if (strncmp(arg, "sub_", 4) == 0 && isxdigit((unsigned char)arg[4])) {
+        char *end;
+        *addr = strtoull(arg + 4, &end, 16);
+        if (!*end)
+            return 0;
+    }
+    return resolve_xref_target(m, L, arg, addr);
+}
+
+static int cmd_cfg(const macho *m, int argc, char **argv)
+{
+    if (argc < 1) {
+        fprintf(stderr, "usage: pry cfg <file> <func | addr>\n");
+        return 2;
+    }
+    if (m->hdr->cputype != CPU_TYPE_ARM64) {
+        fprintf(stderr, "pry: cfg only supports arm64 so far, this is %s\n",
+                macho_arch_name(m->hdr->cputype, m->hdr->cpusubtype));
+        return 1;
+    }
+    labels L = build_labels(m);
+    if (!L.v) {
+        fprintf(stderr, "pry: out of memory\n");
+        return 1;
+    }
+
+    uint64_t start;
+    if (parse_func_target(m, &L, argv[0], &start) < 0) {
+        free_labels(&L);
+        return 1;
+    }
+
+    const struct section_64 *sec = macho_section_at_vm(m, start);
+    if (!sec || !is_code(sec)) {
+        fprintf(stderr, "pry: 0x%" PRIx64 " is not in a code section\n", start);
+        free_labels(&L);
+        return 1;
+    }
+
+    uint64_t *funcs = NULL;
+    size_t nfuncs = 0;
+    if (macho_discover_funcs(m, &funcs, &nfuncs) < 0) {
+        fprintf(stderr, "pry: out of memory\n");
+        free_labels(&L);
+        return 1;
+    }
+
+    uint64_t end = sec->addr + sec->size;
+    for (size_t i = 0; i < nfuncs; i++) {
+        if (funcs[i] > start && funcs[i] < end) {
+            end = funcs[i];
+            break;
+        }
+    }
+    free(funcs);
+
+    macho_cfg cfg;
+    if (macho_build_cfg(m, start, end, &cfg) < 0) {
+        fprintf(stderr, "pry: could not build CFG for 0x%" PRIx64 "\n", start);
+        free_labels(&L);
+        return 1;
+    }
+
+    uint64_t avail;
+    const uint8_t *code = macho_vm_bytes(m, cfg.start, &avail);
+    if (!code) {
+        macho_cfg_free(&cfg);
+        free_labels(&L);
+        return 1;
+    }
+
+    char fname[64];
+    format_location(m, &L, cfg.start, fname, sizeof fname);
+    fputs("digraph \"", stdout);
+    print_dot_escaped(fname);
+    puts("\" {");
+    puts("  node [shape=box, fontname=\"Menlo\", fontsize=10];");
+    puts("  edge [fontname=\"Menlo\", fontsize=9];");
+
+    for (size_t i = 0; i < cfg.nblocks; i++) {
+        const cfg_block *b = &cfg.blocks[i];
+        printf("  bb_%" PRIx64 " [label=\"0x%" PRIx64 ":\\l", b->start, b->start);
+        for (uint64_t pc = b->start; pc < b->end; pc += 4) {
+            const uint8_t *p = code + (pc - cfg.start);
+            uint32_t word = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+                            (uint32_t)p[3] << 24;
+            arm64_insn in;
+            arm64_decode(word, pc, &in);
+            char line[256];
+            size_t len;
+            if (in.operands[0])
+                len = (size_t)snprintf(line, sizeof line, "%9" PRIx64 "  %-8s %s", pc, in.mnemonic, in.operands);
+            else
+                len = (size_t)snprintf(line, sizeof line, "%9" PRIx64 "  %s", pc, in.mnemonic);
+            if (in.has_target && len < sizeof line) {
+                char sym[64];
+                format_location(m, &L, in.target, sym, sizeof sym);
+                snprintf(line + len, sizeof line - len, " <%s>", sym);
+            }
+            print_dot_escaped(line);
+            fputs("\\l", stdout);
+        }
+        puts("\"];");
+    }
+
+    for (size_t i = 0; i < cfg.nblocks; i++) {
+        const cfg_block *b = &cfg.blocks[i];
+        for (int e = 0; e < b->nsucc; e++) {
+            const char *attrs = "";
+            if (b->succ_kind[e] == CFG_EDGE_COND)
+                attrs = " [color=\"green4\", label=\"taken\"]";
+            else if (b->succ_kind[e] == CFG_EDGE_UNCOND)
+                attrs = " [color=\"steelblue\"]";
+            else if (b->nsucc == 2)
+                attrs = " [color=\"crimson\", label=\"fallthrough\"]";
+
+            if (b->succ[e] >= 0) {
+                printf("  bb_%" PRIx64 " -> bb_%" PRIx64 "%s;\n",
+                       b->start, cfg.blocks[b->succ[e]].start, attrs);
+            } else {
+                char ext[64];
+                format_location(m, &L, b->succ_addr[e], ext, sizeof ext);
+                printf("  ext_%" PRIx64 " [shape=ellipse, style=dashed, label=\"", b->succ_addr[e]);
+                print_dot_escaped(ext);
+                puts("\"];");
+                printf("  bb_%" PRIx64 " -> ext_%" PRIx64 " [style=dashed];\n", b->start, b->succ_addr[e]);
+            }
+        }
+        if (b->ends_indirect) {
+            printf("  ind_%" PRIx64 " [shape=ellipse, style=dashed, label=\"unresolved indirect\"];\n",
+                   b->start);
+            printf("  bb_%" PRIx64 " -> ind_%" PRIx64 " [style=dashed];\n", b->start, b->start);
+        }
+    }
+
+    puts("}");
+    macho_cfg_free(&cfg);
+    free_labels(&L);
+    return 0;
+}
+
 static const struct {
     const char *name;
     int (*fn)(const macho *, int, char **);
@@ -1208,6 +1360,7 @@ static const struct {
     {"hex",      cmd_hex,      NULL,            "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},
     {"disasm",   cmd_disasm,   NULL,            "arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]"},
     {"xrefs",    cmd_xrefs,    NULL,            "cross-references to an address or symbol"},
+    {"cfg",      cmd_cfg,      NULL,            "control flow graph as Graphviz DOT: cfg <file> <func | addr>"},
 };
 
 static void usage(FILE *f)

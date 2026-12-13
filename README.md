@@ -29,6 +29,7 @@ strings    C string literals (-a scans all data sections, -n min)
 hex        hexdump: hex <file> <addr | symbol | seg,sect> [len]
 disasm     arm64 disassembly: disasm <file> [addr | symbol | seg,sect] [count]
 xrefs      cross-references to an address or symbol
+cfg        control flow graph as Graphviz DOT: cfg <file> <func | addr>
 ```
 
 Fat binaries pick the host's slice by default; `-a x86_64` picks another.
@@ -45,6 +46,6 @@ left as `.word`).
 1. Mach-O loader: done (fat/thin, symbols, function starts, exports trie)
 2. ARM64 disassembler, differential-tested against `llvm-objdump`: integer, scalar FP, and core AdvSIMD/NEON done
 3. Chained fixups and stubs: done (`pry imports`, stub calls resolve in `disasm`)
-4. Function discovery, basic blocks, CFG, xrefs
+4. Function discovery, basic blocks, CFG, xrefs: done (`pry xrefs`, `pry cfg`)
 5. ELF loader, x86-64 decoder
 6. IR lifting and a decompiler
