@@ -501,6 +501,84 @@ static int cmd_imports(const macho *m, int argc, char **argv)
     return 0;
 }
 
+static int cmd_exports(const macho *m, int argc, char **argv)
+{
+    (void)argc, (void)argv;
+    if (!m->exports_size) {
+        puts("no exports trie in this binary");
+        return 0;
+    }
+    macho_export *exps = NULL;
+    size_t n = 0;
+    if (macho_exports(m, &exps, &n) < 0) {
+        fprintf(stderr, "pry: malformed exports trie\n");
+        return 1;
+    }
+
+    printf("%-18s  %-16s  %s\n", "ADDRESS", "FLAGS", "NAME");
+    for (size_t i = 0; i < n; i++) {
+        const macho_export *e = &exps[i];
+        if (e->flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
+            printf("%-18s  ", "-");
+        else
+            printf("0x%016" PRIx64 "  ", e->addr);
+
+        char fbuf[64];
+        size_t flen = 0;
+        const char *kind = "unknown";
+        if (e->flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
+            kind = "reexport";
+        } else {
+            switch (e->flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) {
+            case EXPORT_SYMBOL_FLAGS_KIND_REGULAR:      kind = "regular"; break;
+            case EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL: kind = "tlv"; break;
+            case EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE:     kind = "absolute"; break;
+            }
+        }
+        flen += (size_t)snprintf(fbuf + flen, sizeof fbuf - flen, "%s", kind);
+        if (e->flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION && flen < sizeof fbuf)
+            flen += (size_t)snprintf(fbuf + flen, sizeof fbuf - flen, ",weak");
+        if (e->flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER && flen < sizeof fbuf)
+            flen += (size_t)snprintf(fbuf + flen, sizeof fbuf - flen, ",stub+resolver");
+        if (e->flags & EXPORT_SYMBOL_FLAGS_STATIC_RESOLVER && flen < sizeof fbuf)
+            flen += (size_t)snprintf(fbuf + flen, sizeof fbuf - flen, ",static_resolver");
+        printf("%-16s  %s", fbuf, e->name);
+
+        if (e->flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
+            const char *lib = e->lib_ordinal >= 1 && e->lib_ordinal <= (uint64_t)m->ndylibs
+                                  ? basename_of(m->dylibs[e->lib_ordinal].name)
+                                  : "bad ordinal";
+            printf(" -> %s (%s)", e->import_name ? e->import_name : e->name, lib);
+        } else if (e->flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) {
+            printf("  (resolver 0x%" PRIx64 ")", e->resolver);
+        }
+        putchar('\n');
+    }
+    printf("\n%zu exports\n", n);
+    macho_exports_free(exps, n);
+    return 0;
+}
+
+static const macho_export *find_export_at(const macho_export *exps, size_t n, uint64_t addr)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (exps[mid].addr < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (size_t i = lo; i < n && exps[i].addr == addr; i++) {
+        if (exps[i].flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
+            continue;
+        if ((exps[i].flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE)
+            continue;
+        return &exps[i];
+    }
+    return NULL;
+}
+
 static int cmd_funcs(const macho *m, int argc, char **argv)
 {
     (void)argc, (void)argv;
@@ -514,6 +592,10 @@ static int cmd_funcs(const macho *m, int argc, char **argv)
         fprintf(stderr, "pry: malformed LC_FUNCTION_STARTS\n");
         return 1;
     }
+    macho_export *exps = NULL;
+    size_t nexps = 0;
+    if (macho_exports(m, &exps, &nexps) < 0)
+        nexps = 0;
 
     size_t unnamed = 0;
     printf("%-18s %8s  %s\n", "ADDRESS", "SIZE", "NAME");
@@ -525,15 +607,19 @@ static int cmd_funcs(const macho *m, int argc, char **argv)
             end = starts[i + 1];
 
         const macho_sym *s = macho_sym_at(m, starts[i]);
+        const macho_export *e = s ? NULL : find_export_at(exps, nexps, starts[i]);
         printf("0x%016" PRIx64 " %8" PRIu64 "  ", starts[i], end - starts[i]);
         if (s) {
             puts(s->name);
+        } else if (e) {
+            puts(e->name);
         } else {
             printf("sub_%" PRIx64 "\n", starts[i]);
             unnamed++;
         }
     }
     printf("\n%zu functions, %zu without a symbol\n", n, unnamed);
+    macho_exports_free(exps, nexps);
     free(starts);
     return 0;
 }
@@ -739,9 +825,9 @@ static int cmd_hex(const macho *m, int argc, char **argv)
     return 0;
 }
 
-/* Every address worth a name: defined symbols, resolved import stubs, and
-   function starts that lost theirs to strip (name == NULL, printed as sub_<addr>).
-   Sorted, one per address (higher prio wins). */
+/* Every address worth a name: defined symbols, exports trie entries, resolved
+   import stubs, and function starts that lost theirs to strip (name == NULL,
+   printed as sub_<addr>). Sorted, one per address (higher prio wins). */
 typedef struct {
     uint64_t    addr;
     const char *name;
@@ -749,8 +835,10 @@ typedef struct {
 } label;
 
 typedef struct {
-    label *v;
-    size_t n;
+    label        *v;
+    size_t        n;
+    macho_export *exps;
+    size_t        nexps;
 } labels;
 
 static int label_cmp(const void *a, const void *b)
@@ -759,6 +847,15 @@ static int label_cmp(const void *a, const void *b)
     if (x->addr != y->addr)
         return x->addr < y->addr ? -1 : 1;
     return y->prio - x->prio;
+}
+
+static void free_labels(labels *L)
+{
+    free(L->v);
+    macho_exports_free(L->exps, L->nexps);
+    L->v = NULL;
+    L->exps = NULL;
+    L->n = L->nexps = 0;
 }
 
 static labels build_labels(const macho *m)
@@ -773,18 +870,33 @@ static labels build_labels(const macho *m)
     if (macho_stubs(m, &stubs, &nstubs) < 0)
         nstubs = 0;
 
-    labels L = {malloc((m->nsorted + nstubs + nstarts + 1) * sizeof(label)), 0};
+    macho_export *exps = NULL;
+    size_t nexps = 0;
+    if (macho_exports(m, &exps, &nexps) < 0)
+        nexps = 0;
+
+    labels L = {malloc((m->nsorted + nexps + nstubs + nstarts + 1) * sizeof(label)), 0, exps, nexps};
     if (!L.v) {
         free(starts);
         free(stubs);
+        macho_exports_free(exps, nexps);
+        L.exps = NULL;
+        L.nexps = 0;
         return L;
     }
     for (size_t i = 0; i < m->nsorted; i++)
         if ((m->syms[i].type & N_TYPE) == N_SECT) {
             const macho_sym *best = macho_sym_at(m, m->syms[i].addr);
             if (best)
-                L.v[L.n++] = (label){m->syms[i].addr, best->name, 3};
+                L.v[L.n++] = (label){m->syms[i].addr, best->name, 4};
         }
+    for (size_t i = 0; i < nexps; i++) {
+        if (exps[i].flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
+            continue;
+        if ((exps[i].flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE)
+            continue;
+        L.v[L.n++] = (label){exps[i].addr, exps[i].name, 3};
+    }
     for (size_t i = 0; i < nstubs; i++)
         L.v[L.n++] = (label){stubs[i].addr, stubs[i].name, 2};
     for (size_t i = 0; i < nstarts; i++)
@@ -921,7 +1033,7 @@ static int cmd_disasm(const macho *m, int argc, char **argv)
             disasm(m, &L, addr, end, count);
         }
     }
-    free(L.v);
+    free_labels(&L);
     return rc;
 }
 
@@ -936,6 +1048,7 @@ static const struct {
     {"sections", cmd_sections, NULL,            "segments and the sections inside them"},
     {"syms",     cmd_syms,     NULL,            "symbol table sorted by address, imports with their dylib"},
     {"imports",  cmd_imports,  NULL,            "chained fixup imports with GOT and stub addresses"},
+    {"exports",  cmd_exports,  NULL,            "exported symbols from the exports trie"},
     {"funcs",    cmd_funcs,    NULL,            "function starts, which survive stripping"},
     {"strings",  NULL,         cmd_strings_raw, "C string literals (-a scans all data sections, -n min)"},
     {"hex",      cmd_hex,      NULL,            "hexdump: hex <file> <addr | symbol | seg,sect> [len]"},

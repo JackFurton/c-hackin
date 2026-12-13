@@ -55,6 +55,15 @@ typedef struct {
 } macho_stub;
 
 typedef struct {
+    char       *name;        /* heap-allocated exported symbol name */
+    uint64_t    addr;        /* vm address (or absolute value); 0 for re-exports */
+    uint64_t    flags;       /* EXPORT_SYMBOL_FLAGS_* */
+    uint64_t    resolver;    /* resolver vm address if STUB_AND_RESOLVER */
+    uint64_t    lib_ordinal; /* 1-based dylib ordinal if REEXPORT */
+    const char *import_name; /* original name in target dylib if REEXPORT (NULL => same as name) */
+} macho_export;
+
+typedef struct {
     const char *path;
     const uint8_t *file; /* the whole file, mmap'd or caller-owned */
     size_t         file_size;
@@ -94,6 +103,8 @@ typedef struct {
     uint64_t                            entryoff;
     const struct linkedit_data_command *function_starts;
     const struct linkedit_data_command *chained_fixups;
+    uint32_t                            exports_off;
+    uint32_t                            exports_size;
 
     char err[256];
 } macho;
@@ -113,9 +124,11 @@ const uint8_t           *macho_section_data(const macho *m, const struct section
 const macho_sym *macho_sym_at(const macho *m, uint64_t addr);
 const macho_sym *macho_sym_named(const macho *m, const char *name);
 
-int macho_function_starts(const macho *m, uint64_t **out, size_t *count);
-int macho_chained_fixups(const macho *m, macho_fixup **out, size_t *count);
-int macho_stubs(const macho *m, macho_stub **out, size_t *count);
+int  macho_function_starts(const macho *m, uint64_t **out, size_t *count);
+int  macho_chained_fixups(const macho *m, macho_fixup **out, size_t *count);
+int  macho_stubs(const macho *m, macho_stub **out, size_t *count);
+int  macho_exports(const macho *m, macho_export **out, size_t *count);
+void macho_exports_free(macho_export *exports, size_t count);
 
 const char *macho_arch_name(int32_t cputype, int32_t cpusubtype);
 const char *macho_lc_str(const struct load_command *lc, uint32_t offset);

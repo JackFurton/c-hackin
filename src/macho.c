@@ -229,6 +229,27 @@ static int index_load_command(macho *m, const struct load_command *lc)
         m->chained_fixups = ld;
         return 0;
     }
+    case LC_DYLD_EXPORTS_TRIE: {
+        NEED(struct linkedit_data_command);
+        const struct linkedit_data_command *ld = (const void *)lc;
+        if (!macho_at(m, ld->dataoff, ld->datasize))
+            return fail(m, "LC_DYLD_EXPORTS_TRIE data extends past end of file");
+        m->exports_off = ld->dataoff;
+        m->exports_size = ld->datasize;
+        return 0;
+    }
+    case LC_DYLD_INFO:
+    case LC_DYLD_INFO_ONLY: {
+        NEED(struct dyld_info_command);
+        const struct dyld_info_command *di = (const void *)lc;
+        if (di->export_size && !m->exports_size) {
+            if (!macho_at(m, di->export_off, di->export_size))
+                return fail(m, "LC_DYLD_INFO export trie extends past end of file");
+            m->exports_off = di->export_off;
+            m->exports_size = di->export_size;
+        }
+        return 0;
+    }
     }
     return 0;
 }
@@ -906,5 +927,184 @@ int macho_stubs(const macho *m, macho_stub **out, size_t *count)
         qsort(list, n, sizeof *list, cmp_stub);
     *out = list;
     *count = n;
+    return 0;
+}
+
+#define TRIE_MAX_DEPTH  256
+#define TRIE_MAX_PREFIX 65536
+
+typedef struct {
+    const uint8_t *base;
+    const uint8_t *end;
+    uint64_t       base_vm;
+    macho_export  *list;
+    size_t         n;
+    size_t         cap;
+    char          *prefix;
+    size_t         plen;
+    size_t         pcap;
+    size_t         anc[TRIE_MAX_DEPTH];
+    size_t         visits;
+    size_t         max_visits;
+} trie_ctx;
+
+static int trie_walk(trie_ctx *w, size_t off, size_t depth)
+{
+    if (depth >= TRIE_MAX_DEPTH || ++w->visits > w->max_visits)
+        return -1;
+    for (size_t i = 0; i < depth; i++)
+        if (w->anc[i] == off)
+            return -1;
+    w->anc[depth] = off;
+
+    const uint8_t *p = w->base + off;
+    if (p >= w->end)
+        return -1;
+
+    uint64_t term_sz;
+    if (uleb128(&p, w->end, &term_sz) < 0 || term_sz > (uint64_t)(w->end - p))
+        return -1;
+
+    if (term_sz > 0) {
+        const uint8_t *tp = p;
+        const uint8_t *tend = p + term_sz;
+        uint64_t flags;
+        if (uleb128(&tp, tend, &flags) < 0)
+            return -1;
+
+        macho_export e;
+        memset(&e, 0, sizeof e);
+        e.flags = flags;
+
+        if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
+            if (uleb128(&tp, tend, &e.lib_ordinal) < 0)
+                return -1;
+            const uint8_t *nul = memchr(tp, 0, (size_t)(tend - tp));
+            if (!nul)
+                return -1;
+            if (*tp)
+                e.import_name = (const char *)tp;
+        } else {
+            uint64_t sym_off;
+            if (uleb128(&tp, tend, &sym_off) < 0)
+                return -1;
+            if ((flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE)
+                e.addr = sym_off;
+            else
+                e.addr = w->base_vm + sym_off;
+            if (flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) {
+                uint64_t res_off;
+                if (uleb128(&tp, tend, &res_off) < 0)
+                    return -1;
+                e.resolver = w->base_vm + res_off;
+            }
+        }
+
+        e.name = malloc(w->plen + 1);
+        if (!e.name)
+            return -1;
+        memcpy(e.name, w->prefix, w->plen);
+        e.name[w->plen] = '\0';
+
+        if (w->n == w->cap) {
+            size_t ncap = w->cap ? w->cap * 2 : 64;
+            macho_export *grown = realloc(w->list, ncap * sizeof *grown);
+            if (!grown) {
+                free(e.name);
+                return -1;
+            }
+            w->list = grown;
+            w->cap = ncap;
+        }
+        w->list[w->n++] = e;
+        p = tend;
+    }
+
+    if (p >= w->end)
+        return 0;
+    uint8_t nchildren = *p++;
+    size_t saved = w->plen;
+
+    for (unsigned i = 0; i < nchildren; i++) {
+        const uint8_t *nul = memchr(p, 0, (size_t)(w->end - p));
+        if (!nul)
+            return -1;
+        size_t elen = (size_t)(nul - p);
+        const uint8_t *edge = p;
+        p = nul + 1;
+
+        uint64_t child_off;
+        if (uleb128(&p, w->end, &child_off) < 0)
+            return -1;
+        if (child_off == 0 || child_off >= (uint64_t)(w->end - w->base))
+            return -1;
+        if (saved + elen > TRIE_MAX_PREFIX)
+            return -1;
+        if (saved + elen > w->pcap) {
+            size_t ncap = w->pcap ? w->pcap * 2 : 256;
+            while (ncap < saved + elen)
+                ncap *= 2;
+            char *grown = realloc(w->prefix, ncap);
+            if (!grown)
+                return -1;
+            w->prefix = grown;
+            w->pcap = ncap;
+        }
+        memcpy(w->prefix + saved, edge, elen);
+        w->plen = saved + elen;
+
+        if (trie_walk(w, (size_t)child_off, depth + 1) < 0)
+            return -1;
+        w->plen = saved;
+    }
+    return 0;
+}
+
+static int cmp_export(const void *a, const void *b)
+{
+    const macho_export *x = a, *y = b;
+    if (x->addr != y->addr)
+        return x->addr < y->addr ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+void macho_exports_free(macho_export *exports, size_t count)
+{
+    if (!exports)
+        return;
+    for (size_t i = 0; i < count; i++)
+        free(exports[i].name);
+    free(exports);
+}
+
+/*
+ * LC_DYLD_EXPORTS_TRIE (and LC_DYLD_INFO's export_off/export_size) stores
+ * exported symbols in a ULEB128-encoded prefix trie that survives `strip`.
+ */
+int macho_exports(const macho *m, macho_export **out, size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+    if (!m->exports_size)
+        return 0;
+
+    trie_ctx w;
+    memset(&w, 0, sizeof w);
+    w.base = m->base + m->exports_off;
+    w.end = w.base + m->exports_size;
+    w.base_vm = m->text ? m->text->vmaddr : 0;
+    w.max_visits = (size_t)m->exports_size + 1024;
+
+    if (trie_walk(&w, 0, 0) < 0) {
+        free(w.prefix);
+        macho_exports_free(w.list, w.n);
+        return -1;
+    }
+    free(w.prefix);
+
+    if (w.n > 1)
+        qsort(w.list, w.n, sizeof *w.list, cmp_export);
+    *out = w.list;
+    *count = w.n;
     return 0;
 }

@@ -27,6 +27,10 @@ check "sections match otool -l" \
 check "load commands match otool -l" \
     diff <("$PRY" lc $S | awk '{print $3}') <(otool -l $S | awk '/^ +cmd / {print $2}')
 check "imports name their dylib" grep -q '_strcmp  (libSystem.B.dylib)' <("$PRY" syms $S)
+check "exports match dyld_info" \
+    diff <(dyld_info -arch arm64 -exports $S | awk '/^ +0x/ { print $2 }' | sort) \
+         <("$PRY" exports $S | awk '/^0x/ { print $3 }' | sort)
+check "exports name stripped /bin/zsh functions" grep -qE '0x[0-9a-f]+ +[0-9]+ +_addbuiltins$' <("$PRY" funcs /bin/zsh)
 check "entry point resolves to _main" grep -qE '^entry +0x[0-9a-f]+  _main$' <("$PRY" info $S)
 check "funcs survive strip" diff <(addrs $S) <(addrs $S.stripped)
 check "stripped funcs are unnamed" grep -q '2 functions, 2 without a symbol' <("$PRY" funcs $S.stripped)
