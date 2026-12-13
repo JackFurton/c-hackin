@@ -52,6 +52,9 @@ check "xrefs finds string via adrp+add" bash -c 'a=$("'"$PRY"'" strings -a "'"$S
 check "xrefs finds calls to local function" grep -qE 'call +_main\+0x.+bl +0x[0-9a-f]+ <_check>' <("$PRY" xrefs $S _check)
 check "xrefs finds calls to imported stub" grep -qE 'call +_check\+0x.+bl +0x[0-9a-f]+ <_strcmp>' <("$PRY" xrefs $S _strcmp)
 check "xrefs finds GOT data read in /bin/ls" grep -qE 'read +sub_[0-9a-f]+\+0x' <("$PRY" xrefs /bin/ls ___stderrp)
+check "cfg emits Graphviz digraph for _main" grep -q '^digraph "_main" {' <("$PRY" cfg $S _main)
+check "cfg recovers branch and fallthrough edges" bash -c '"'"$PRY"'" cfg "'"$S"'" _main | grep -q "label=\"taken\"" && "'"$PRY"'" cfg "'"$S"'" _main | grep -q "label=\"fallthrough\""'
+check "cfg handles stripped sub_ targets" bash -c 'f=$("'"$PRY"'" funcs "'"$S"'.stripped" | awk "/^0x/ {print \$3; exit}"); "'"$PRY"'" cfg "'"$S"'.stripped" "$f" | grep -q "^digraph \"sub_"'
 check "disasm refuses x86_64" bash -c "! '$PRY' -a x86_64 disasm /bin/ls 2>/dev/null"
 check "fat file picks requested slice" grep -qE '^arch +x86_64$' <("$PRY" -a x86_64 info /bin/ls)
 check "missing slice is an error" bash -c "! '$PRY' -a i386 info /bin/ls"

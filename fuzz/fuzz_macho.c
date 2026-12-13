@@ -68,6 +68,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t nxrefs;
     if (macho_xrefs(&m, 0, 0, &xrefs, &nxrefs) == 0)
         free(xrefs);
+    uint64_t *funcs;
+    size_t nfuncs;
+    if (macho_discover_funcs(&m, &funcs, &nfuncs) == 0) {
+        for (size_t i = 0; i < nfuncs && i < 8; i++) {
+            const struct section_64 *sec = macho_section_at_vm(&m, funcs[i]);
+            if (!sec)
+                continue;
+            uint64_t end = sec->addr + sec->size;
+            if (i + 1 < nfuncs && funcs[i + 1] < end)
+                end = funcs[i + 1];
+            macho_cfg cfg;
+            if (macho_build_cfg(&m, funcs[i], end, &cfg) == 0)
+                macho_cfg_free(&cfg);
+        }
+        free(funcs);
+    }
     for (int i = 1; i <= m.nsects; i++) {
         const uint8_t *d = macho_section_data(&m, m.sects[i]);
         volatile uint8_t sink = 0;
